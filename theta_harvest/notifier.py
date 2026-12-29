@@ -8,6 +8,8 @@ from typing import Any
 
 import httpx
 
+from .run_summary import RunSummary
+
 
 LOGGER = logging.getLogger(__name__)
 MAX_MESSAGE_LENGTH = 3_500
@@ -22,12 +24,14 @@ class LarkNotifier:
         start_date: date,
         end_date: date,
         secrets: tuple[str, ...] = (),
+        summary: RunSummary | None = None,
     ) -> None:
         self.webhook_url = webhook_url
         self.storage = storage
         self.start_date = start_date
         self.end_date = end_date
         self.secrets = tuple(value for value in secrets if value)
+        self.summary = summary
 
     def notify_error(
         self,
@@ -61,10 +65,33 @@ class LarkNotifier:
                 trace,
             )
         )
-        for secret in (*self.secrets, self.webhook_url):
-            message = message.replace(secret, "***")
-        message = message[:MAX_MESSAGE_LENGTH]
+        self._send(self._redact(message)[:MAX_MESSAGE_LENGTH])
 
+    def _redact(self, message: str) -> str:
+        for secret in (*self.secrets, self.webhook_url):
+            if secret:
+                message = message.replace(secret, "***")
+        return message
+
+    def notify_summary(self, elapsed: float) -> None:
+        if self.summary is None:
+            return
+        text = self.summary.format(self.storage, self.start_date, self.end_date, elapsed)
+        text = self._redact(f"{text}\n主机 {socket.gethostname()}")
+        page = 1
+        while text:
+            prefix = "" if page == 1 else f"ThetaData 采集汇总（续 {page}）\n"
+            limit = MAX_MESSAGE_LENGTH - len(prefix)
+            cut = len(text)
+            if cut > limit:
+                cut = text.rfind("\n", 0, limit + 1)
+                if cut <= 0:
+                    cut = limit
+            self._send(prefix + text[:cut])
+            text = text[cut:].lstrip("\n")
+            page += 1
+
+    def _send(self, message: str) -> None:
         for attempt in range(1, 4):
             try:
                 response = httpx.post(
@@ -81,8 +108,8 @@ class LarkNotifier:
                 return
             except Exception as send_error:
                 LOGGER.warning(
-                    "Lark 告警发送失败，第 %d/3 次: %s: %s",
+                    "Lark 消息发送失败，第 %d/3 次: %s: %s",
                     attempt,
                     type(send_error).__name__,
-                    send_error,
+                    self._redact(str(send_error)),
                 )

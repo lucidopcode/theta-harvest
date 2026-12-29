@@ -1,6 +1,6 @@
 # ThetaData 全量美股期权链采集器
 
-本项目通过官方 `thetadata` Python SDK 获取多个美股标的的历史期权链，将 OHLC、Quote 和 Greeks 按合约分钟拼接，可选择按日保存 CSV，或实时批量写入 ClickHouse。
+本项目通过官方 `thetadata` Python SDK 获取多个美股标的的历史期权链。可将 OHLC、Quote 和 Greeks 按合约分钟拼接为 CSV 或 ClickHouse 宽表，也可将七项原始数据分表直写 ClickHouse。
 
 ## 安装
 
@@ -11,14 +11,20 @@ python -m venv venv
 .\venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
-复制 `config.example.toml` 为 `config.toml`，填写 ThetaData API key、ClickHouse 和 Lark 配置。真实配置已被 `.gitignore` 忽略。
+复制 `config.example.toml` 为 `config.toml` 可同时支持旧宽表和按数据集采集。真实配置已被 `.gitignore` 忽略。仅使用 `--dataset` 时，最小配置如下。
 
 ```toml
 api_key = "your_api_key"
 symbols = ["NVDA", "AAPL", "CBRS", "NBIS"]
-output_dir = "data"
-max_concurrent_requests = 8
-grpc_request_deadline_seconds = 300
+
+[clickhouse]
+host = "your_clickhouse_host"
+port = 9000
+user = "your_clickhouse_user"
+password = "your_clickhouse_password"
+
+[lark]
+webhook_url = "your_lark_webhook_url"
 ```
 
 ## 运行
@@ -29,19 +35,19 @@ grpc_request_deadline_seconds = 300
 .\venv\Scripts\python.exe main.py --start-date 2026-09-15 --end-date 2026-09-15 --storage csv
 ```
 
-`--storage` 默认为 `csv`。CSV 模式下，有有效完成标记的 `symbol + data_date` 会在调用数据接口前直接跳过。需要重新获取上游修订数据时使用 `--force`：
+未指定 `--dataset` 时，存储默认为 `csv`。CSV 模式下，有有效完成标记的 `symbol + data_date` 会在调用数据接口前直接跳过。需要重新获取上游修订数据时使用 `--force`：
 
 ```powershell
 .\venv\Scripts\python.exe main.py --start-date 2026-09-15 --end-date 2026-09-15 --force
 ```
 
-ClickHouse 模式同样实时调用 ThetaData，不读取或生成 CSV。`--force` 不允许用于此模式：
+仅指定 `--storage clickhouse` 时沿用原宽表流程，同样实时调用 ThetaData，不读取或生成 CSV。`--force` 不允许用于此模式：
 
 ```powershell
 .\venv\Scripts\python.exe main.py --start-date 2026-09-15 --end-date 2026-09-15 --storage clickhouse
 ```
 
-程序通过 `option_list_expirations()` 获取全部到期日，再用 trade/quote 两类 `option_list_dates()` 判断哪些到期日在指定范围内有数据。三个历史接口固定传入：
+CSV 和 ClickHouse 宽表模式通过 `option_list_expirations()` 获取全部到期日，再用 trade/quote 两类 `option_list_dates()` 判断哪些到期日在指定范围内有数据。三个历史接口固定传入：
 
 - `interval="1m"`
 - `strike="*"`
@@ -49,29 +55,69 @@ ClickHouse 模式同样实时调用 ThetaData，不读取或生成 CSV。`--forc
 
 程序不传 `start_time` 和 `end_time`，由 ThetaData SDK 使用默认美东时间 `09:30:00–16:00:00`。API 返回的 timezone 不做转换；CSV timestamp 会保留原始本地时间及 UTC offset，例如 `2026-09-15T09:30:00-0400`。
 
+### 按数据集采集
+
+使用 `--dataset` 选择数据，默认直写 ClickHouse，也可以显式指定 `--storage clickhouse`。数据集名称不区分大小写，可用空格、逗号分隔或重复传参。`all` 单独使用。原 CSV 模式和 `--force` 不支持按数据集采集。
+
+```powershell
+# 只采分钟盘口
+.\venv\Scripts\python.exe main.py --dataset quote --start-date 2026-09-15 --end-date 2026-09-15
+
+# 只采成交、Greeks 和独立 IV
+.\venv\Scripts\python.exe main.py --dataset bar greeks iv --start-date 2026-09-15 --end-date 2026-09-15
+
+# 全部七项
+.\venv\Scripts\python.exe main.py --dataset all --start-date 2026-09-15 --end-date 2026-09-15
+```
+
+| `--dataset` | 采集内容 | `us_market` 目标表 |
+|---|---|---|
+| `activity` | 报价和成交合约清单 | `td_option_activity_1d` |
+| `quote` | 分钟盘口 | `td_option_quote_1m` |
+| `bar` 或 `ohlc` | 分钟成交 | `td_option_ohlc_1m` |
+| `greeks` | 全量 Greeks | `td_option_greeks_1m` |
+| `iv` | 独立隐含波动率 | `td_option_iv_1m` |
+| `oi` | 未平仓量 | `td_option_oi_1d` |
+| `event` | 指定截点前的最后报价 | `td_option_quote_event` |
+
+沿用 `config.toml` 的 `symbols`、`api_key`、并发、超时和 Lark 配置。`[clickhouse]` 只需提供 `host`、`port`、`user`、`password`。只校验所选业务表和 `td_option_sync_progress`，不建表、不改表。采集分钟数据和 EVENT 时会按需查询交易日历、合约清单、到期日和可用日期。未选 `activity` 时，发现合约所用的清单仅保留在内存中。请确保同一标的和日期只有一个采集进程在写入。
+
+- 分别采集报价及成交合约清单、分钟盘口、分钟成交、全量 Greeks、独立 IV、OI 和截点前的最后报价。按美东交易日请求，时间戳统一存为 UTC 毫秒。原接口未提供 PIT 时间时写 `0 / UNKNOWN`。每次实际插入均由 ClickHouse 生成新的 `updated_at`。
+- OI 按下一交易日的报告查询，可能超出命令的结束日。报告未发布时保留 `PENDING_OI`，稍后用相同日期重跑。仅在标的曾换代码时需要额外指定 `[[dataset.symbol_history]]`，其中 `ticker` 为任务标的，`symbol` 为历史代码，`start` 和 `end` 为有效期的起止日期。
+- EVENT 只使用严格早于截点的同日 tick。[ThetaData 报价说明](https://thetadata.net/docs/operations_python/option_history_quote.html)未明确时间戳来自 SIP 还是市场参与者。程序自动记录来源及依据，配置文件无需填写。来源未知时保留报价，EVENT 标记为 `PARTIAL`，其他数据集可独立完成。
+- 不落盘暂存。写入缓冲总额为 1,024 MiB，包括排队、写入、核验和重试中的批次。SDK 响应、转换、驱动和 EVENT 候选另占内存。每批最多 250,000 行或 128 MiB，最长组批 5 秒。批次按业务键回读 `FINAL` 核对后再提交进度。写入最多尝试 5 次，进程内复用原批次。
+- 全部完成返回 `0`。有未决缺口或采集失败返回 `1`，可查看进度表的 `status` 和 `last_error` 后重跑。不支持 `--force`。每个数据集用自己的 `DAY` 记录判断完成状态。所选各项均已完成且签名匹配时，跳过认证和所有 ThetaData 请求。先采 `quote` 再采 `quote iv`，只补 IV 和必要的发现信息。七项全选时另维护 `ALL / DAY` 汇总。未完成的日期会重新核对发现信息，跳过已确认分片。若 EVENT 仅缺时钟依据且签名未变，则复用已核验的报价，整日仍为 `PARTIAL`。
+
 ### ThetaData 并发
 
 `max_concurrent_requests` 控制同一个已认证 ThetaClient session 内的最大并发请求数。VALUE、STANDARD、PRO 期权订阅的官方上限分别为 2、4、8；配置缺失时默认为 1，以保持旧配置的串行行为。
 
-每个 `expiration + data_date` 内的 OHLC、Quote、Greeks 仍依次请求，避免嵌套并发超过订阅上限。CSV 使用有界任务队列并发处理历史批次。ClickHouse 先统一发现日期，再严格按 `data_date` 顺序同步：当天不同 expiration 最多并发到配置上限，当天全部任务结束并成功写入数据和进度、删除当天 Arrow 临时分片后，才开始下一天。
+七表直写模式按标的和交易日推进，分钟接口按到期日并发，EVENT 串行分窗读取。CSV 和宽表模式下，每个 `expiration + data_date` 内的 OHLC、Quote、Greeks 仍依次请求，避免嵌套并发超过订阅上限。CSV 使用有界任务队列并发处理历史批次。ClickHouse 先统一发现日期，再严格按 `data_date` 顺序同步：当天不同 expiration 最多并发到配置上限，当天全部任务结束并成功写入数据和进度、删除当天 Arrow 临时分片后，才开始下一天。
 
 `grpc_request_deadline_seconds` 是每次 ThetaData gRPC stream 的总时限，默认 300 秒，有效范围为 30–3600 秒。超过时限后 gRPC 会取消当前 stream 并返回 `DEADLINE_EXCEEDED`，随后进入现有的最多 5 次重试，避免单个 worker 永久卡住。该值是整个 RPC 的总 deadline，不是空闲超时；如果正常的大响应确实需要更长时间，应适当调高。
 
 ### AWS Linux 服务管理
 
-服务器需要预先安装 Python 3.12 或更高版本，并在项目根目录准备好 `config.toml`。首次启动会自动创建 `.venv` 并安装依赖；任务通过 `nohup` 在后台运行，SSH 断开不会终止采集。
+服务器需要 Python 3.12 或更高版本。脚本默认读取项目根目录的 `config.toml`，也可用 `--config PATH` 指定其他配置，相对路径从项目根目录解析。首次启动会创建 `.venv` 并安装依赖。后续启动若发现 ThetaData SDK 缺失或版本与 `requirements.txt` 不符，会自动执行 `pip install -r requirements.txt`。
+
+下列 `start` 命令任选一条。`--dataset all` 只采集七项数据集。单独指定 `--storage clickhouse` 仍采集原期权链宽表。
 
 ```bash
 chmod +x scripts/theta-harvest.sh
 
+./scripts/theta-harvest.sh start 2026-09-15 2026-09-15 --dataset quote
+./scripts/theta-harvest.sh start 2026-09-15 2026-09-15 --dataset bar greeks iv --config config.prod.toml
+./scripts/theta-harvest.sh start 2026-09-15 2026-09-15 --dataset all
+
 ./scripts/theta-harvest.sh start 2026-09-15 2026-09-15
 ./scripts/theta-harvest.sh start 2026-09-15 2026-09-15 --storage csv --force
 ./scripts/theta-harvest.sh start 2026-09-15 2026-09-15 --storage clickhouse
+
 ./scripts/theta-harvest.sh status
 ./scripts/theta-harvest.sh stop
 ```
 
-日志保存在 `logs/`，当前任务 PID 保存在 `run/theta-harvest.pid`。`start` 会拒绝重复启动；`stop` 在确认 PID 属于本项目后发送 `SIGTERM`，最多等待 30 秒，不会自动强制终止其他进程。
+任务通过 `nohup` 在后台运行，SSH 断开不会终止采集。日志保存在 `logs/`，当前任务 PID 保存在 `run/theta-harvest.pid`。若任务在启动检查时已结束，脚本会清理 PID 文件并返回采集程序的退出码。`start` 会拒绝重复启动。`stop` 在确认 PID 属于本项目后发送 `SIGTERM`，最多等待 30 秒，不会自动强制终止其他进程。
 
 ## CSV 存储与完成标记
 
@@ -101,7 +147,7 @@ CSV 唯一键是 `symbol, expiration, strike, right, timestamp`，`data_date` �
 
 旧版 `data/<year>/<symbol>.csv` 文件不会自动迁移或参与新日文件去重。修复时间范围和时区后，应重新抓取所需日期生成新的日文件。
 
-## ClickHouse 存储与进度
+## ClickHouse 宽表存储与进度（未指定 `--dataset`）
 
 先执行 [clickhouse_schema.sql](clickhouse_schema.sql) 创建并核对正式表。程序启动时也会执行相同的 `CREATE TABLE IF NOT EXISTS`，随后严格检查列类型、引擎、分区键和排序键；不兼容时立即退出，不会自动修改表。
 
@@ -110,6 +156,15 @@ ClickHouse 模式将每个完整日期的 Arrow 临时分片通过 Native TCP、
 数据表使用无版本列的 `ReplacingMergeTree()`。人工删除某日进度后再次同步，不会删除旧数据；相同排序键在后台 merge 后保留后写入记录。merge 前要求立即去重的查询应使用 `FINAL`。如果新版彻底缺少旧唯一键，旧行不会自动消失，这类修复需要人工删除对应数据分区行后再同步。
 
 ClickHouse 只保存键、OHLC、Quote，以及 `delta, gamma, theta, vega, rho, underlying_time, underlying_price`。NaN 和正负无穷写为 `NULL`，合法零值保留。时间列使用 `America/New_York`。
+
+## Lark 任务汇总
+
+通过 Python 或 `theta-harvest.sh` 启动的采集任务结束后，会用现有的 `[lark].webhook_url` 发送一次汇总，保留原有即时错误告警。即使全部命中已完成进度也会发送。内容过长时会拆成多条消息。
+
+- 使用 `--dataset` 时，按标的、日期和所选数据集统计。CSV 和旧 ClickHouse 宽表按标的、日期统计。重试、多次报错和 `ALL` 汇总标记都不会重复计数。
+- 汇总列出总耗时、成功项及确认行数、无数据和已跳过项。成功行数包含本次完成日中复用的已确认分片，不能当作新增行数。
+- 失败明细包含标的、日期、数据集、出错操作和原因。有分片信息时会列出到期日、期权方向等。接口或写入失败计入失败，数据库仍保留原有进度状态，供下次重跑。
+- 单独列出部分完成、等待 OI 的原因。任务异常中断时会报告出错阶段，尚无最终结果的项列为未确认。进程被强制终止或无法读取有效 Webhook 时，可能无法发送汇总。
 
 ## 错误和重试
 

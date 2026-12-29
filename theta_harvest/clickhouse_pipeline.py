@@ -173,6 +173,8 @@ class ClickHouseThetaOptionHarvester(BaseThetaOptionHarvester):
         skipped_dates = [value for value in requested_dates if value not in pending_dates]
         for data_date in skipped_dates:
             LOGGER.info("ClickHouse 跳过已同步日期: symbol=%s date=%s", symbol, data_date)
+            if self.summary is not None:
+                self.summary.record(symbol, data_date, "CHAIN", "SKIPPED")
         if not pending_dates:
             LOGGER.info("%s 请求范围日期均已同步，不调用 ThetaData API", symbol)
             return
@@ -184,6 +186,8 @@ class ClickHouseThetaOptionHarvester(BaseThetaOptionHarvester):
             ",".join(value.isoformat() for value in skipped_dates) or "无",
         )
         total_started = time.perf_counter()
+        pending_set = set(pending_dates)
+        first_failure = len(result.failures)
         try:
             expiration_frame = _to_polars(
                 call_with_retry(
@@ -194,7 +198,9 @@ class ClickHouseThetaOptionHarvester(BaseThetaOptionHarvester):
                 )
             )
         except Exception as exc:
-            result.failures.append(FailedRequest("option_list_expirations", symbol, error=str(exc)))
+            failure = FailedRequest.from_exception("option_list_expirations", symbol, exc)
+            result.failures.append(failure)
+            self._record_failed_days(symbol, pending_set, [failure])
             return
 
         expirations = sorted(
@@ -202,7 +208,6 @@ class ClickHouseThetaOptionHarvester(BaseThetaOptionHarvester):
             for value in _date_values(expiration_frame, "expiration")
             if value >= min(pending_dates)
         )
-        pending_set = set(pending_dates)
         checked = {value: set() for value in pending_dates}
         written = {value: set() for value in pending_dates}
         incomplete: set[date] = set()
@@ -301,8 +306,8 @@ class ClickHouseThetaOptionHarvester(BaseThetaOptionHarvester):
                             exc,
                         )
                         result.failures.append(
-                            FailedRequest(
-                                "arrow_staging", symbol, expiration, data_date, str(exc)
+                            FailedRequest.from_exception(
+                                "arrow_staging", symbol, exc, expiration, data_date
                             )
                         )
                         history_failures += 1
@@ -328,6 +333,7 @@ class ClickHouseThetaOptionHarvester(BaseThetaOptionHarvester):
                     day_elapsed,
                 )
 
+                parts = stager.parts_by_date.get(data_date, [])
                 try:
                     if data_date in incomplete:
                         LOGGER.warning(
@@ -336,7 +342,6 @@ class ClickHouseThetaOptionHarvester(BaseThetaOptionHarvester):
                             data_date,
                         )
                         continue
-                    parts = stager.parts_by_date.get(data_date, [])
                     insert_started = time.perf_counter()
                     if not parts:
                         self.storage.write_no_data(
@@ -366,6 +371,19 @@ class ClickHouseThetaOptionHarvester(BaseThetaOptionHarvester):
                             row_count,
                         )
                     insert_elapsed += time.perf_counter() - insert_started
+                except Exception as exc:
+                    operation = "clickhouse_insert" if parts else "clickhouse_progress_insert"
+                    failure = FailedRequest.from_exception(
+                        operation, symbol, exc, data_date=data_date
+                    )
+                    self._record_failed_days(symbol, {data_date}, [failure])
+                    raise
+                else:
+                    if self.summary is not None:
+                        self.summary.record(
+                            symbol, data_date, "CHAIN", "COMPLETE" if parts else "NO_DATA",
+                            rows=row_count if parts else 0,
+                        )
                 finally:
                     stager.discard_date(data_date)
 
@@ -388,4 +406,5 @@ class ClickHouseThetaOptionHarvester(BaseThetaOptionHarvester):
                 time.perf_counter() - total_started,
             )
         finally:
+            self._record_failed_days(symbol, pending_set, result.failures[first_failure:])
             stager.close()

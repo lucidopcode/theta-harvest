@@ -164,6 +164,8 @@ class ThetaOptionHarvester(BaseThetaOptionHarvester):
             )
             if is_complete:
                 skipped_dates.append(data_date)
+                if self.summary is not None:
+                    self.summary.record(symbol, data_date, "CHAIN", "SKIPPED")
                 LOGGER.info(
                     "跳过已完整抓取日期: symbol=%s date=%s status=%s",
                     symbol,
@@ -195,6 +197,7 @@ class ThetaOptionHarvester(BaseThetaOptionHarvester):
         )
         total_started = time.perf_counter()
         pending_set = set(pending_dates)
+        first_failure = len(result.failures)
         try:
             expiration_frame = _to_polars(
                 call_with_retry(
@@ -205,9 +208,9 @@ class ThetaOptionHarvester(BaseThetaOptionHarvester):
                 )
             )
         except Exception as exc:
-            result.failures.append(
-                FailedRequest("option_list_expirations", symbol, error=str(exc))
-            )
+            failure = FailedRequest.from_exception("option_list_expirations", symbol, exc)
+            result.failures.append(failure)
+            self._record_failed_days(symbol, pending_set, [failure])
             return
 
         expirations = sorted(
@@ -293,7 +296,9 @@ class ThetaOptionHarvester(BaseThetaOptionHarvester):
                             exc,
                         )
                         result.failures.append(
-                            FailedRequest("arrow_staging", symbol, expiration, data_date, str(exc))
+                            FailedRequest.from_exception(
+                                "arrow_staging", symbol, exc, expiration, data_date
+                            )
                         )
                         history_failures += 1
                         history_successes -= 1
@@ -357,11 +362,11 @@ class ThetaOptionHarvester(BaseThetaOptionHarvester):
                             traceback.format_exc(),
                         )
                         result.failures.append(
-                            FailedRequest(
+                            FailedRequest.from_exception(
                                 "completion_marker:no_data",
                                 symbol,
+                                exc,
                                 data_date=data_date,
-                                error=str(exc),
                             )
                         )
                         self._notify_error(
@@ -369,6 +374,10 @@ class ThetaOptionHarvester(BaseThetaOptionHarvester):
                             f"symbol={symbol} date={data_date}",
                             exc,
                         )
+                    else:
+                        pending_set.discard(data_date)
+                        if self.summary is not None:
+                            self.summary.record(symbol, data_date, "CHAIN", "NO_DATA")
                     continue
 
                 if is_complete or should_write_partial:
@@ -394,11 +403,11 @@ class ThetaOptionHarvester(BaseThetaOptionHarvester):
                             traceback.format_exc(),
                         )
                         result.failures.append(
-                            FailedRequest(
+                            FailedRequest.from_exception(
                                 "daily_csv_write",
                                 symbol,
+                                exc,
                                 data_date=data_date,
-                                error=str(exc),
                             )
                         )
                         self._notify_error(
@@ -440,11 +449,11 @@ class ThetaOptionHarvester(BaseThetaOptionHarvester):
                         traceback.format_exc(),
                     )
                     result.failures.append(
-                        FailedRequest(
+                        FailedRequest.from_exception(
                             "completion_marker",
                             symbol,
+                            exc,
                             data_date=data_date,
-                            error=str(exc),
                         )
                     )
                     self._notify_error(
@@ -452,6 +461,13 @@ class ThetaOptionHarvester(BaseThetaOptionHarvester):
                         f"symbol={symbol} date={data_date}",
                         exc,
                     )
+                else:
+                    pending_set.discard(data_date)
+                    if self.summary is not None:
+                        self.summary.record(
+                            symbol, data_date, "CHAIN", "COMPLETE",
+                            rows=result.rows_by_file[str(output_path)],
+                        )
 
             if written_paths:
                 result.written_files[symbol] = written_paths
@@ -463,8 +479,9 @@ class ThetaOptionHarvester(BaseThetaOptionHarvester):
         except Exception as exc:
             LOGGER.error("处理 %s 时发生未恢复错误\n%s", symbol, traceback.format_exc())
             self._notify_error("symbol_pipeline", f"symbol={symbol}", exc)
-            result.failures.append(FailedRequest("symbol_pipeline", symbol, error=str(exc)))
+            result.failures.append(FailedRequest.from_exception("symbol_pipeline", symbol, exc))
         finally:
+            self._record_failed_days(symbol, pending_set, result.failures[first_failure:])
             stager.close()
 
     def _fetch_batch(

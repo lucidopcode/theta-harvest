@@ -9,9 +9,17 @@ PID_FILE="$ROOT_DIR/run/theta-harvest.pid"
 usage() {
   cat >&2 <<EOF
 Usage:
-  $0 start YYYY-MM-DD YYYY-MM-DD [--storage csv|clickhouse] [--force]
+  $0 start YYYY-MM-DD YYYY-MM-DD --dataset NAME ... [--storage clickhouse] [--config PATH]
+  $0 start YYYY-MM-DD YYYY-MM-DD [--storage csv|clickhouse] [--force] [--config PATH]
   $0 status
   $0 stop
+
+  --dataset selects ACTIVITY, QUOTE, BAR (OHLC), GREEKS, IV, OI, EVENT or all.
+  Separate names with spaces or commas, or repeat --dataset. Use all on its own.
+  Datasets write directly to ClickHouse. Without --dataset, use CSV (default)
+  or the legacy ClickHouse options chain.
+  --force is only available for CSV.
+  Relative config paths are resolved from the project root (default: config.toml).
 EOF
 }
 
@@ -47,28 +55,43 @@ find_python() {
 }
 
 ensure_runtime() {
-  if [[ ! -f "$ROOT_DIR/config.toml" ]]; then
-    echo "Error: $ROOT_DIR/config.toml does not exist. Copy config.example.toml and configure it first." >&2
-    return 1
-  fi
-
-  local python_bin
-  python_bin="$(find_python || true)"
-  if [[ -z "$python_bin" ]]; then
-    echo "Error: Python 3.12 or newer is required." >&2
+  local config_path="$ROOT_DIR/config.toml"
+  while (( $# )); do
+    case "$1" in
+      --config) shift; config_path="${1:-}" ;;
+      --config=*) config_path="${1#*=}" ;;
+    esac
+    if [[ -z "$config_path" ]]; then
+      echo "Error: --config requires a path." >&2
+      return 2
+    fi
+    shift
+  done
+  if [[ ! -f "$config_path" ]]; then
+    echo "Error: $config_path does not exist. Copy config.example.toml and configure it first." >&2
     return 1
   fi
 
   local venv_dir="$ROOT_DIR/.venv"
   local venv_python="$venv_dir/bin/python"
   if [[ ! -x "$venv_python" ]]; then
+    local python_bin
+    if ! python_bin="$(find_python)"; then
+      echo "Error: Python 3.12 or newer is required." >&2
+      return 1
+    fi
     echo "Creating virtual environment: $venv_dir"
     "$python_bin" -m venv "$venv_dir"
     "$venv_python" -m pip install --upgrade pip
-    "$venv_python" -m pip install -r "$ROOT_DIR/requirements.txt"
   elif ! "$venv_python" -c 'import sys; raise SystemExit(sys.version_info < (3, 12))'; then
     echo "Error: $venv_dir was created with Python below 3.12. Back it up or remove it, then start again." >&2
     return 1
+  fi
+
+  local installed_sdk
+  installed_sdk="$("$venv_python" -c 'from importlib.metadata import version; print(version("thetadata"))' 2>/dev/null || true)"
+  if [[ -z "$installed_sdk" ]] || ! grep -Fxq "thetadata==$installed_sdk" "$ROOT_DIR/requirements.txt"; then
+    "$venv_python" -m pip install -r "$ROOT_DIR/requirements.txt"
   fi
 }
 
@@ -102,7 +125,7 @@ start_service() {
   fi
   rm -f -- "$PID_FILE"
 
-  ensure_runtime
+  ensure_runtime "${extra_arguments[@]}"
 
   local run_id
   local log_file
@@ -121,10 +144,17 @@ start_service() {
 
   sleep 1
   if ! process_is_running "$process_pid"; then
-    echo "Error: theta-harvest exited during startup. Recent log output:" >&2
-    tail -n 50 "$log_file" >&2 || true
+    local exit_code=0
+    wait "$process_pid" || exit_code=$?
     rm -f -- "$PID_FILE"
-    return 1
+    if (( exit_code == 0 )); then
+      echo "theta-harvest completed successfully."
+      echo "Log: $log_file"
+    else
+      echo "Error: theta-harvest exited with status $exit_code. Recent log output:" >&2
+      tail -n 50 "$log_file" >&2 || true
+    fi
+    return "$exit_code"
   fi
 
   echo "theta-harvest started successfully."

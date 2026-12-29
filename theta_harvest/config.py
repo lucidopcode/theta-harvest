@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 import tomllib
 
@@ -14,6 +14,7 @@ class AppConfig:
     grpc_request_deadline_seconds: int
     clickhouse: ClickHouseConfig | None
     lark: LarkConfig
+    dataset: dict = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -39,7 +40,7 @@ def _required_string(section: dict[str, object], key: str, section_name: str) ->
     return value.strip()
 
 
-def load_config(path: Path) -> AppConfig:
+def load_config(path: Path, *, raw_mode: bool = False) -> AppConfig:
     if not path.is_file():
         raise ValueError(f"配置文件不存在: {path}")
 
@@ -105,16 +106,22 @@ def load_config(path: Path) -> AppConfig:
         if not isinstance(port, int) or not 1 <= port <= 65535:
             raise ValueError("config.toml 的 [clickhouse].port 必须是有效端口")
         clickhouse = ClickHouseConfig(
-            database=_required_string(raw_clickhouse, "database", "clickhouse"),
+            database="us_market" if raw_mode else _required_string(raw_clickhouse, "database", "clickhouse"),
             host=_required_string(raw_clickhouse, "host", "clickhouse"),
             port=port,
             user=_required_string(raw_clickhouse, "user", "clickhouse"),
             password=_required_string(raw_clickhouse, "password", "clickhouse"),
-            data_table=_required_string(raw_clickhouse, "data_table", "clickhouse"),
-            progress_table=_required_string(
+            data_table="" if raw_mode else _required_string(raw_clickhouse, "data_table", "clickhouse"),
+            progress_table="td_option_sync_progress" if raw_mode else _required_string(
                 raw_clickhouse, "progress_table", "clickhouse"
             ),
         )
+
+    dataset = {}
+    if raw_mode:
+        dataset = raw.get("dataset", raw.get("clickhouse_raw", {}))
+        if not isinstance(dataset, dict):
+            raise ValueError("config.toml 的 [dataset] 必须是配置表")
 
     return AppConfig(
         api_key=api_key.strip(),
@@ -124,4 +131,5 @@ def load_config(path: Path) -> AppConfig:
         grpc_request_deadline_seconds=grpc_request_deadline_seconds,
         clickhouse=clickhouse,
         lark=lark,
+        dataset=dataset,
     )

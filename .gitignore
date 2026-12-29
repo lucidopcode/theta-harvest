@@ -13,3 +13,4 @@ config.toml
 test-output/
 logs/
 run/
+/docs/us-options-collection/

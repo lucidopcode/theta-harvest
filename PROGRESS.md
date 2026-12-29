@@ -2,7 +2,7 @@
 
 ## Current Status
 
-ThetaData 采集器现已支持单个认证 session 内的有界并发采集；正式 PRO 配置使用 8 workers。ClickHouse 历史采集严格按日期顺序执行，仅在当天 expiration 之间并发。所有 ThetaData gRPC stream 默认应用可配置的 300 秒总 deadline，超时后进入现有重试，避免 worker 无限卡住；重新认证生成的新 client 同样带 deadline。26 个非 live 测试全部通过；当前无代码阻塞。
+已为按数据集采集、CSV 和旧 ClickHouse 宽表增加 Lark 任务汇总。非 live 测试 178 项通过、1 项未选，git diff --check 通过。本轮仅使用模拟采集、模拟存储和本地通知测试，未请求真实 ThetaData、写入数据库或向真实 Lark 群发消息。实现无阻塞。EVENT 报价时钟来源仍待确认。
 
 ## Completed
 
@@ -32,7 +32,7 @@ ThetaData 采集器现已支持单个认证 session 内的有界并发采集；�
 - 真实时间范围为 `2026-09-15 09:30:00-04:00` 至 `16:00:00-04:00`，最早到期日 `2026-09-16`，最晚 `2029-01-19`。
 - 同日期第二次运行约 6.4 秒完成，明确输出“请求范围内所有 symbol/date 均已同步，不创建 ThetaData client”，没有重复采集或写入。
 - 测试后 `config.toml` 的 symbols 已恢复为 `NVDA, AAPL, CBRS, NBIS`。
-- 新增 `max_concurrent_requests` 配置，范围 1–8；缺失时默认为 1，正式 PRO 配置为 8，示例配置为 4。
+- 新增 `max_concurrent_requests` 配置，范围 1–8；缺失时默认为 1，正式 PRO 配置为 8。
 - 并发分为日期发现和历史批次两阶段；不同到期日并发，每个 `expiration + data_date` 内 OHLC/Quote/Greeks 仍串行，避免嵌套超限。
 - 有界任务调度器最多保留 workers 个运行中或待消费结果；主线程按完成顺序立即写 Arrow，CSV/ClickHouse 完整性语义保持不变。
 - `RefreshingThetaClient` 并发 session 失效测试通过：多个旧 session 请求同时失败时只创建一个新 client。
@@ -55,6 +55,24 @@ ThetaData 采集器现已支持单个认证 session 内的有界并发采集；�
 - CLI 的 client factory 会为首次认证和 session 失效后重新创建的 client 应用相同 deadline；`DEADLINE_EXCEEDED` 由原有最多 5 次重试和 Lark 耗尽告警处理。
 - 新增 deadline 注入、显式 timeout、重试耗尽、重新认证后 deadline 保留和配置边界测试；非 live 测试现为 `26 passed, 1 deselected`，`compileall` 通过。
 - 已删除旧兼容脚本 `scripts/start_aws_linux.sh`，README 仅保留正式管理脚本 `scripts/theta-harvest.sh` 的使用说明。
+- 使用 SDK 1.0.19 实测 NVDA 和 SPY。ACTIVITY 报价及成交清单各返回 4,460 和 2,259 行，NVDA 单合约四个分钟接口各 391 行，GREEKS 为 31 列，IV 为 14 列。SPY 10:30 前最后报价为 10:29:59.720 ET 的 1.81 / 1.82，报告 OI 为 97,863。
+- 新增 `美股期权数据采集技术方案.md`，设计覆盖全部到期日的七张业务表与一张分片进度表。八表统一使用 `ReplacingMergeTree(updated_at)`，首次写入和同一份数据重写均由服务端重新生成 UTC 微秒时间，不建视图。已通过 ClickHouse 26.3.9.8 的只读 `EXPLAIN AST` 检查。
+- 将七张业务表和一张进度表的 DDL 单独保存到 `clickhouse_raw_schema.sql`。离线比对确认，相对上次只读解析的版本，仅删除 EVENT 的响应行序字段，保留全部 13 个原始报价字段。未执行 SQL 文件。
+- 更新《美股期权数据采集技术方案》第 4 至 6 节，明确 1 GB 缓冲限额、内存重试、分片提交顺序、EVENT 中断恢复和 `ALL / DAY` 整日标记。整日已完成且签名匹配时，在创建 ThetaData 客户端前跳过。
+- 同步更新 `clickhouse_raw_schema.sql` 和文档中的七张业务表，新增 `clickhouse_raw_add_availability.sql` 供已建表手动补列。离线比对八条 DDL 一致，去掉新增 14 列后与上一版 SQL 完全相同。按旧列清单模拟两次补列，结果与新建表列定义及顺序一致。
+- 将本次需求的三个文件集中存放在 `docs/us-options-collection/`，保留方案内的相对链接。Git 仅忽略该需求子目录，其他需求可在 `docs/` 下独立建目录。现有采集程序依赖的 `clickhouse_schema.sql` 保留在项目根目录。
+- 新增独立 SDK 请求、字段转换、合约发现、OI 归属、EVENT 截点、内存批量写入及进度恢复。更新 README、示例配置和 Linux 脚本帮助。原始模式不依赖本地 SQL 文件，不执行 DDL。
+- 使用 ClickHouse 只读连接核对八张预建表的列、PIT 默认值、引擎、分区及键，并检查进度、合约和七张业务表的回读查询。业务数据和进度的 INSERT 均省略 `updated_at`。
+- 新模式单进程共享 1,024 MiB 写入缓冲，不生成本地数据暂存文件。业务批次按键和值核对后才提交分片进度，整日签名匹配且为 `COMPLETE` 时不创建 ThetaData 客户端。
+- 模拟测试覆盖七项采集、命令行重跑零 API 请求、慢写限流、跨批失败、进度写入重试、合约清单恢复、报告日换代码、延迟 OI、EVENT 中断重算及同毫秒冲突。
+- 更新 CLI、脚本、配置示例和技术方案。`--dataset` 支持空格、逗号、重复参数及大小写混用，`ohlc` 映射到 `bar`。单独使用 `--storage clickhouse` 继续走原宽表流程。
+- 只校验所选业务表和进度表，只写入所选数据集。新增按数据集的 `DAY` 进度和全量 `ALL / DAY` 汇总。覆盖单项重跑、组合增量、跨组合补齐汇总、子集变更使旧汇总失效，以及 OI 报告日历故障隔离。
+- 保留 EVENT 表的来源和依据字段，程序忽略配置文件中的手动时钟值。示例仅列兼容各模式所需的字段。实际配置删除与默认值相同的输出目录和请求超时，保留并发 8 以及旧宽表配置。
+- 启动脚本支持 `--config PATH` 和 `--config=PATH`，按 `requirements.txt` 检查既有虚拟环境的 ThetaData SDK。启动检查时任务已结束的，清理 PID 文件并返回原退出码。补充 README 的单项、多项及全量启动示例。
+- 新增 8 个脚本回归用例，在临时目录模拟采集和 pip，覆盖参数透传、版本不匹配、快速完成及失败退出。另模拟首次创建虚拟环境、安装失败、重试成功和复用已安装版本。
+- 复用现有 Lark Webhook，在任务返回或抛出异常后发送结果和耗时，保留原即时错误告警。整日标记全部命中也发送汇总。长消息分条发送，脱敏后再分条，发送失败不改变采集退出码。
+- 按标的、日期和所选数据集统计，原期权链按标的及日期统计。成功项统计已确认行数，单列无数据、已跳过、失败、部分完成、等待 OI 和未确认项。接口或写入失败在通知中显示失败，原整日进度仍可保留 PARTIAL 供重跑。
+- 模拟验证混合结果、失败分片定位、重试根因、跨日期合并、整日及部分跳过、写入中断、脱敏和长消息。README 已写明统计口径。
 
 ## In Progress
 
@@ -62,20 +80,26 @@ ThetaData 采集器现已支持单个认证 session 内的有界并发采集；�
 
 ## Known Issues
 
+- To Confirm：非零 `available_at` 建议使用 UTC Unix 毫秒。现有七项实测样本均未发现明确的源端 PIT 时间，不能用事件或入库时间推算。
+- 新方案的缓冲限额不含 SDK 返回的 DataFrame、转换开销及 EVENT 候选状态，进程峰值需实测。进程退出后未确认的分片可能需要重新请求，未完成的 EVENT 单元从开盘重算。
+- 新模式按最后写入时间取同键值，较旧载荷后写可能覆盖较新行情。真实合并和重写尚未做数据库写入验证。避免多个进程同时采集同一标的和日期。
+- To Confirm：ThetaData 的 tick 报价时间戳来自 SIP 还是参与者。仅缺 `CLOCK_UNKNOWN` 时，重跑复用已核验的截点报价，整日仍为 `PARTIAL`，会重新检查日历及发现信息。
+- SDK 1.0.19 原生 gRPC 抽样曾成功，安装后复核出现连接超时和一次会话失效。使用同一官方端点的 HTTP/2 传输配合 SDK 编解码、重新认证后补验通过，生产网络代码未修改。
 - 如果另一台机器持续使用同一 ThetaData API key，多个独立登录仍会互相使 session 失效；本轮已确认测试期间没有其他任务占用。
 - `ReplacingMergeTree()` 只替换相同排序键；新版彻底缺少的旧唯一键不会自动删除，需要人工清理对应 symbol/date 后重同步。
 - 后台 merge 完成前查询可能看到同键多行；需要即时去重时使用 `FINAL`。
-- ClickHouse 数据写入成功但进度写入失败时，下次会重写整日；这是预期的至少一次写入语义，最终由 ReplacingMergeTree 合并。
-- 未完成日期按日完整重抓，不实现单 expiration/API 的跨进程断点。
-- 当前 Windows 环境的 WSL Bash 启动被系统拒绝，因此本轮未重新执行 `bash -n`；脚本改动仅为参数透传，需在 AWS 部署前复核。
+- 现有 ClickHouse 宽表模式在数据写入成功但进度写入失败时，下次会重写整日，最终由 ReplacingMergeTree 合并。该模式未实现单 expiration/API 的跨进程断点。
 - 本机真实测试经过 `127.0.0.1:10809` SOCKS 代理，8 workers 会共享代理/下行带宽；本机总耗时较此前本机串行约 13 分钟改善约 20%，未达到理论 2–3 分钟，AWS 直连效果需单独测量。
 - gRPC deadline 是整个 stream 的总时限，不是无数据空闲时限；若正常超大响应超过 300 秒，需要按实际耗时提高 `grpc_request_deadline_seconds`。
 
 ## Next Steps
 
-- 在 Amazon Linux 上运行 `bash -n scripts/theta-harvest.sh`，再使用服务脚本启动 ClickHouse 模式。
+- 在获准发送通知的环境核对真实 Lark 群中的成功、部分失败和全部跳过汇总。
+- 获得可靠的报价时钟依据后，更新采集器对源端时间戳的判定，再重跑受影响的 EVENT。
+- 在获准写入的测试环境执行七项单标的、单日验收，核对同键重写、进度恢复、整日重跑、峰值内存和吞吐。
+- 在 Amazon Linux 上验证旧虚拟环境的 SDK 更新和后台任务的 `start`、`status`、`stop`，真实采集仅在获准写入的环境执行。
 - 在 AWS 直连环境记录 8 workers 的阶段耗时；若服务端或网络争用导致收益有限，只需将 `max_concurrent_requests` 调整为 4。
-- 根据实际业务日期运行其余配置 symbols；NVDA 2026-09-15 和 2026-09-16 已有完成进度，将自动跳过。
+- 原宽表模式下，NVDA 2026-09-15 和 2026-09-16 已有完成进度。七表直写模式使用独立进度。
 - 如需验证人工重同步，可删除目标 symbol/date 的进度后再运行，并分别用普通查询和 `FINAL` 检查物理重复及合并结果。
 - 将本次 `NoDataFoundError` 分类修复部署到 AWS 后，复跑此前失败日期，确认日志只输出一次“按空结果处理”且继续完成其他到期日。
 - 在 AWS 使用长日期范围观察新的“开始历史日批次/历史日批次完成”日志，确认 `/tmp` 只保留当前日期分片并监控内存峰值。

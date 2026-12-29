@@ -1,4 +1,4 @@
-thetadata>=1.0.9,<2
+thetadata==1.0.19
 polars>=1.33.1,<2
 python-dotenv>=1.2,<2
 socksio>=1,<2

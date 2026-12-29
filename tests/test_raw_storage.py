@@ -1,0 +1,271 @@
+from __future__ import annotations
+
+from datetime import date, datetime, timezone
+from unittest.mock import Mock
+
+from clickhouse_driver import errors
+import polars as pl
+import pytest
+
+from theta_harvest import raw_storage as raw
+from theta_harvest.config import ClickHouseConfig
+
+
+DAY = date(2026, 6, 12)
+EXP = date(2026, 6, 19)
+STAMP = datetime(2026, 6, 12, 14, 30, 0, 123000, timezone.utc)
+CONFIG = ClickHouseConfig("legacy", "localhost", 9000, "user", "password", "old", "old_progress")
+PROGRESS = {
+    "ticker": "NVDA", "data_date": DAY, "dataset": "ALL", "source_symbol": "NVDA",
+    "shard_key": "DAY", "api_method": "DAY", "sdk_version": "1.0.19",
+    "request_signature": "signature", "status": "COMPLETE",
+}
+PROGRESS_VALUES = (
+    "NVDA", DAY, "ALL", "NVDA", date(1970, 1, 1), "DAY", "DAY", "1.0.19",
+    "signature", "COMPLETE", 0, 0, 0, "",
+)
+
+
+def _frame(dataset: str) -> pl.DataFrame:
+    values = {
+        "ticker": "NVDA", "data_date": DAY, "symbol": "NVDA1", "expiration": EXP,
+        "strike": 170.0, "right": "CALL", "timestamp": STAMP, "request_type": "quote",
+        "underlying_timestamp": None, "position_date": date(2026, 6, 11),
+        "cut_at_utc": STAMP.replace(hour=15), "clock_source": "UNKNOWN",
+        "clock_evidence": "", "available_at": 0, "availability_type": "UNKNOWN",
+        "bid": float("nan"), "ask": float("inf"), "iv_error": float("-inf"),
+    }
+    columns = raw.COLUMNS[dataset]
+    data = {name: [values.get(name, 0)] * 2 for name in columns}
+    data.update(strike=[170.0, 172.5], available_at=[0, 12345], availability_type=["UNKNOWN", "SOURCE"])
+    return pl.DataFrame(data, schema={name: _dtype(name) for name in columns})
+
+
+def _dtype(name: str) -> pl.DataType:
+    kind = raw._TYPES.get(name, "Nullable(Float64)")
+    if "DateTime64" in kind:
+        return pl.Datetime("ms", "UTC")
+    if kind.startswith("Enum8"):
+        return pl.String
+    return {
+        "Date": pl.Date, "Float64": pl.Float64, "UInt64": pl.UInt64,
+        "Nullable(Int64)": pl.Int64, "Nullable(Float64)": pl.Float64,
+    }.get(kind, pl.String)
+
+
+def _columns(frame: pl.DataFrame) -> list[tuple]:
+    return list(zip(*frame.rows()))
+
+
+@pytest.mark.parametrize("dataset", raw.TABLES)
+def test_columnar_insert_and_readback_of_all_business_fields(dataset: str) -> None:
+    frame = _frame(dataset)
+    client = Mock()
+    client.execute.side_effect = [frame.height, _columns(frame.reverse())]
+    storage = raw.RawStorage(CONFIG, client)
+    storage.write_batch(dataset, frame.with_columns(pl.lit(STAMP).alias("updated_at")))
+    insert, verify = client.execute.call_args_list
+    assert insert.args[0].startswith(f"INSERT INTO us_market.{raw.TABLES[dataset]} (")
+    assert insert.kwargs == {"columnar": True, "types_check": False}
+    assert "updated_at" not in insert.args[0] + verify.args[0]
+    assert pl.DataFrame(insert.args[1], schema=frame.schema, orient="col").equals(frame)
+    assert " FINAL " in verify.args[0]
+    assert verify.kwargs["columnar"]
+    keys = verify.kwargs["external_tables"][0]
+    assert keys["data"] == frame.select(raw.KEYS[dataset]).rows()
+    key = {"ACTIVITY": "request_type", "EVENT": "cut_at_utc"}.get(dataset, "timestamp")
+    assert keys["structure"][-1][0] == key
+    if key == "timestamp":
+        assert keys["data"][0][-1].microsecond == 123000
+
+
+@pytest.mark.parametrize("bad_col", ["bid", "ask", "strike", "available_at", "underlying_timestamp"])
+def test_same_row_count_does_not_hide_payload_or_key_difference(bad_col: str) -> None:
+    frame = _frame("GREEKS")
+    bad = _columns(frame)
+    index = frame.columns.index(bad_col)
+    bad[index] = (STAMP if bad_col == "underlying_timestamp" else None, bad[index][1])
+    client = Mock()
+    client.execute.side_effect = [2, bad]
+    with pytest.raises(RuntimeError, match="回读不一致"):
+        raw.RawStorage(CONFIG, client).write_batch("GREEKS", frame)
+
+
+@pytest.mark.parametrize("complete", [False, True])
+def test_uncertain_batch_checks_every_slice_before_confirmation(monkeypatch, complete: bool) -> None:
+    monkeypatch.setattr(raw, "_VERIFY_ROWS", 1)
+    frame = _frame("BAR")
+    client = Mock()
+    client.execute.side_effect = [
+        errors.SocketTimeoutError("read timeout"), _columns(frame.head(1)),
+        _columns(frame.tail(1)) if complete else [],
+    ]
+    storage = raw.RawStorage(CONFIG, client)
+    if complete:
+        storage.write_batch("BAR", frame)
+    else:
+        with pytest.raises(RuntimeError, match="回读不一致"):
+            storage.write_batch("BAR", frame)
+    assert [call.args[0].split()[0] for call in client.execute.call_args_list] == [
+        "INSERT", "SELECT", "SELECT",
+    ]
+
+
+def test_duplicate_key_or_extra_fields_never_reach_clickhouse() -> None:
+    frame = _frame("EVENT")
+    client = Mock()
+    storage = raw.RawStorage(CONFIG, client)
+    with pytest.raises(ValueError, match="重复业务键"):
+        storage.write_batch("EVENT", frame.with_columns(pl.lit(170.0).alias("strike")))
+    with pytest.raises(ValueError, match="写入列不匹配"):
+        storage.write_batch("EVENT", frame.with_columns(pl.lit(1).alias("unexpected")))
+    client.execute.assert_not_called()
+
+
+def test_progress_uses_full_key_defaults_and_latest_signature_after_timeout() -> None:
+    client = Mock()
+    client.execute.side_effect = [
+        TimeoutError(), [PROGRESS_VALUES], [(*PROGRESS_VALUES, STAMP)],
+        TimeoutError(), [PROGRESS_VALUES],
+    ]
+    storage = raw.RawStorage(CONFIG, client)
+    storage.save_progress({**PROGRESS, "updated_at": STAMP})
+    result = storage.progress("NVDA", DAY, DAY, days_only=True)
+    assert result[0]["request_signature"] == "signature"
+    assert result[0]["updated_at"] == STAMP
+    with pytest.raises(RuntimeError, match="进度回读不一致"):
+        storage.save_progress({**PROGRESS, "request_signature": "revised"})
+    insert, confirm, read = client.execute.call_args_list[:3]
+    assert "updated_at" not in insert.args[0]
+    assert insert.args[1] == [[value] for value in PROGRESS_VALUES]
+    assert " FINAL " in confirm.args[0] and set(confirm.args[1]) == set(raw._PROGRESS_KEY)
+    assert " FINAL " in read.args[0] and "dataset IN %(datasets)s" in read.args[0]
+    assert set(read.args[1]["datasets"]) == {"ALL", *raw.TABLES}
+    assert "source_symbol = %(ticker)s" in read.args[0]
+    assert "expiration = toDate('1970-01-01') AND shard_key = 'DAY'" in read.args[0]
+    assert "status =" not in read.args[0] and "request_signature =" not in read.args[0]
+
+
+@pytest.mark.parametrize("dataset", ["ALL", *raw.TABLES])
+def test_daily_marker_must_be_confirmed_even_when_insert_returned_success(dataset: str) -> None:
+    client = Mock()
+    old = (*PROGRESS_VALUES[:2], dataset, *PROGRESS_VALUES[3:])
+    client.execute.side_effect = [1, [old]]
+    with pytest.raises(RuntimeError, match="进度回读不一致"):
+        raw.RawStorage(CONFIG, client).save_progress(
+            {**PROGRESS, "dataset": dataset, "status": "RUNNING"}
+        )
+
+
+def test_one_query_returns_both_all_and_dataset_day_records_in_any_state() -> None:
+    client = Mock()
+    client.execute.return_value = [
+        (*PROGRESS_VALUES, STAMP),
+        (*PROGRESS_VALUES[:2], "QUOTE", *PROGRESS_VALUES[3:9], "FAILED", *PROGRESS_VALUES[10:], STAMP),
+    ]
+    rows = raw.RawStorage(CONFIG, client).progress("NVDA", DAY, DAY, days_only=True)
+    assert [(r["dataset"], r["status"]) for r in rows] == [("ALL", "COMPLETE"), ("QUOTE", "FAILED")]
+    client.execute.assert_called_once()
+
+
+def test_restore_contracts_filters_activity_and_uses_oi_report_day() -> None:
+    client = Mock()
+    client.execute.side_effect = [[("NVDA1", EXP, 170.0, "PUT")], []]
+    storage = raw.RawStorage(CONFIG, client)
+    activity = storage.contracts("NVDA", DAY, "ACTIVITY", "trade")
+    report_day = date(2026, 6, 15)
+    oi = storage.contracts("NVDA", report_day, "OI")
+    assert activity.rows() == [("NVDA1", EXP, 170.0, "PUT")]
+    assert oi.is_empty() and oi.schema == activity.schema
+    first, second = client.execute.call_args_list
+    assert " FINAL " in first.args[0] and " FINAL " in second.args[0]
+    assert first.args[1]["request_type"] == "trade"
+    assert "request_type" not in second.args[0] and second.args[1]["day"] == report_day
+
+
+def _metadata() -> tuple[list, list]:
+    tables, columns = [], []
+    for dataset, table in {**raw.TABLES, "PROGRESS": raw._PROGRESS}.items():
+        keys = raw.KEYS.get(dataset, raw._PROGRESS_KEY)
+        tables.append([
+            table, "ReplacingMergeTree(`updated_at`) PARTITION BY toYYYYMM(data_date)",
+            "toYYYYMM(data_date)", ", ".join(keys[:3]), ", ".join(keys),
+        ])
+        defaults = {
+            "updated_at": "now64(6, 'UTC')", "available_at": "0",
+            "availability_type": "'UNKNOWN'", "clock_source": "'UNKNOWN'", "clock_evidence": "''",
+        }
+        if dataset == "PROGRESS":
+            defaults.update(
+                expiration="toDate('1970-01-01')", row_count="0", retry_count="0",
+                elapsed_ms="0", last_error="''",
+            )
+        for col in (*raw.COLUMNS.get(dataset, raw._PROGRESS_COLUMNS), "updated_at"):
+            columns.append([
+                table, col, raw._TYPES.get(col, "Nullable(Float64)"),
+                "DEFAULT" if col in defaults else "", defaults.get(col, ""),
+            ])
+    return tables, columns
+
+
+def test_preinstalled_tables_are_only_read_and_legacy_database_is_ignored(monkeypatch) -> None:
+    client = Mock()
+    factory = Mock(return_value=client)
+    monkeypatch.setattr(raw, "Client", factory)
+    client.execute.side_effect = _metadata()
+    storage = raw.RawStorage(CONFIG)
+    storage.validate()
+    storage.close()
+    assert factory.call_args.kwargs["database"] == "us_market"
+    assert len(client.execute.call_args_list) == 2
+    for call in client.execute.call_args_list:
+        assert call.args[0].startswith("SELECT ") and "database = 'us_market'" in call.args[0]
+        assert len(call.args[1]["tables"]) == 8
+    client.disconnect.assert_called_once_with()
+
+
+def test_subset_validation_needs_only_requested_tables_and_progress() -> None:
+    tables, columns = _metadata()
+    selected = frozenset({"BAR", "QUOTE"})
+    required = {raw.TABLES["BAR"], raw.TABLES["QUOTE"], raw._PROGRESS}
+    client = Mock()
+    client.execute.side_effect = [
+        [row for row in tables if row[0] in required],
+        [row for row in columns if row[0] in required],
+    ]
+    raw.RawStorage(CONFIG, client).validate(selected)
+    for call in client.execute.call_args_list:
+        assert set(call.args[1]["tables"]) == required
+
+
+@pytest.mark.parametrize("missing", [raw.TABLES["IV"], raw._PROGRESS])
+def test_subset_validation_still_blocks_missing_required_table(missing: str) -> None:
+    tables, columns = _metadata()
+    client = Mock()
+    client.execute.side_effect = [[row for row in tables if row[0] != missing], columns]
+    with pytest.raises(RuntimeError, match=missing):
+        raw.RawStorage(CONFIG, client).validate(frozenset({"IV"}))
+
+
+@pytest.mark.parametrize("bad_index", range(1, 5))
+def test_wrong_version_partition_primary_or_sort_key_blocks_collection(bad_index: int) -> None:
+    tables, columns = _metadata()
+    tables[0][bad_index] = "ReplacingMergeTree()"
+    client = Mock()
+    client.execute.side_effect = [tables, columns]
+    with pytest.raises(RuntimeError, match="引擎或键"):
+        raw.RawStorage(CONFIG, client).validate()
+
+
+@pytest.mark.parametrize("col,index,value", [
+    ("available_at", 2, "Int64"), ("availability_type", 4, "'SOURCE'"),
+    ("updated_at", 4, "now64(3, 'UTC')"), ("updated_at", 3, "MATERIALIZED"),
+    ("last_error", 4, "' '"),
+])
+def test_wrong_column_type_or_default_blocks_collection(col: str, index: int, value: str) -> None:
+    tables, columns = _metadata()
+    next(field for field in columns if field[1] == col)[index] = value
+    client = Mock()
+    client.execute.side_effect = [tables, columns]
+    with pytest.raises(RuntimeError, match=col):
+        raw.RawStorage(CONFIG, client).validate()

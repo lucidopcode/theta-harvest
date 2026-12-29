@@ -1,0 +1,690 @@
+"""End-to-end raw-mode tests. No network calls and no database clients."""
+
+from collections import defaultdict
+from datetime import date, datetime, time
+from pathlib import Path
+from unittest.mock import Mock
+
+import polars as pl
+import pytest
+
+from theta_harvest import cli, raw_storage
+from theta_harvest.raw_frames import EASTERN
+from theta_harvest.raw_pipeline import RawHarvester
+from theta_harvest.raw_progress import RawSettings, identity
+from theta_harvest.raw_sdk import HISTORY_METHODS, RawSDK, ResponseTooLarge
+from theta_harvest.raw_storage import TABLES
+from theta_harvest.raw_writer import BatchWriter
+
+DAY = date(2020, 1, 3)
+REPORT = date(2020, 1, 6)
+EXP = date(2020, 1, 17)
+SYNTHETIC_CLOCK = ("SIP", "synthetic test feed")
+
+
+@pytest.fixture
+def lark_messages(monkeypatch):
+    messages = []
+    monkeypatch.setattr(cli.LarkNotifier, "_send", lambda self, text: messages.append(text))
+    return messages
+
+
+@pytest.fixture
+def known_clock(monkeypatch):
+    monkeypatch.setattr(RawSDK, "QUOTE_CLOCK", SYNTHETIC_CLOCK)
+
+
+class MemoryStore:
+    def __init__(self):
+        self.rows = {}
+        self.batches = defaultdict(list)
+        self.log = []
+        self.fail = None
+
+    def validate(self, datasets):
+        self.validated = datasets
+        self.log.append("validate")
+
+    def close(self):
+        self.log.append("close")
+
+    def progress(self, ticker, start, end, *, days_only=False):
+        return [r for r in self.rows.values()
+                if r["ticker"] == ticker and start <= r["data_date"] <= end
+                and (not days_only or r["shard_key"] == "DAY")]
+
+    def save_progress(self, row):
+        assert "updated_at" not in row
+        self.log.append((row["dataset"], row["status"]))
+        self.rows[identity(row)] = row.copy()
+
+    def contracts(self, ticker, day, dataset, request_type=""):
+        data = pl.concat(self.batches[dataset])
+        if request_type:
+            data = data.filter(pl.col("request_type") == request_type)
+        return data.filter(pl.col("data_date") == day).select(
+            "symbol", "expiration", "strike", "right"
+        ).unique()
+
+    def write_batch(self, dataset, frame):
+        assert "updated_at" not in frame.columns
+        self.log.append((dataset, "write"))
+        if self.fail == dataset:
+            raise TimeoutError("fake batch failure")
+        self.batches[dataset].append(frame)
+
+    def state(self, kind, key=None):
+        if kind == "ALL":
+            key = "DAY"
+        return next(r for r in self.rows.values() if r["dataset"] == kind
+                    and (r["shard_key"] == key if key else r["shard_key"] != "DAY"))
+
+
+def client():
+    api = Mock()
+    api.calendar_on_date.side_effect = lambda date: pl.DataFrame([dict(
+        type="weekend" if date.weekday() > 4 else "open", open="09:30", close="16:00"
+    )])
+    api.option_list_expirations.return_value = pl.DataFrame({"expiration": [EXP]})
+    api.option_list_dates.return_value = pl.DataFrame({"date": [DAY]})
+    contract = dict(symbol="XYZ", expiration=str(EXP), strike=10.0, right="CALL")
+    api.option_list_contracts.return_value = pl.DataFrame([contract])
+    tick = datetime.combine(DAY, time(9, 31), EASTERN)
+    at = dict(**contract, timestamp=tick)
+    quote = pl.DataFrame([{**at, **{f"{side}{attr}": 1 for side in ("bid", "ask")
+                                     for attr in ("", "_exchange", "_condition", "_size")}}])
+    api.option_history_quote.side_effect = lambda interval, start_time, end_time, **kw: (
+        quote if interval == "1m" or start_time <= tick.time() <= end_time else pl.DataFrame()
+    )
+    api.option_history_ohlc.return_value = pl.DataFrame([
+        dict(**at, open=1, high=1, low=1, close=1, volume=1, count=1, vwap=1)
+    ])
+    model = dict(**at, bid=1, ask=2, implied_vol=0.3, iv_error=0.01,
+                 underlying_timestamp=tick, underlying_price=9.8)
+    api.option_history_greeks_implied_volatility.return_value = pl.DataFrame([
+        dict(**model, bid_implied_vol=0.2, midpoint=1.5, ask_implied_vol=0.4)
+    ])
+    metrics = ("delta theta vega rho epsilon lambda gamma vanna charm vomma veta vera speed "
+               "zomma color ultima d1 d2 dual_delta dual_gamma").split()
+    api.option_history_greeks_all.return_value = pl.DataFrame([
+        {**model, **dict.fromkeys(metrics, 0.0)}
+    ])
+    api.option_history_open_interest.return_value = pl.DataFrame([
+        dict(**contract, timestamp=datetime.combine(REPORT, time(6, 30), EASTERN), open_interest=100)
+    ])
+    return api
+
+
+def run(store, api, options=RawSettings(), workers=2):
+    return RawHarvester(store, lambda: RawSDK(api), options=options, workers=workers).run(
+        ("XYZ",), DAY, DAY
+    )
+
+
+def test_complete_day_skips_authentication_and_all_api_calls(tmp_path, monkeypatch, known_clock):
+    store, api = MemoryStore(), client()
+    monkeypatch.chdir(tmp_path)
+    assert run(store, api) == 0
+    assert set(store.batches) == set(TABLES)
+    assert store.log[1] == ("ALL", "RUNNING") and store.log[-1] == ("ALL", "COMPLETE")
+    assert store.state("OI")["data_date"] == REPORT
+    assert store.batches["OI"][0]["position_date"][0] == DAY
+    assert store.state("EVENT")["row_count"] == 8
+    assert store.state("ACTIVITY", "trade")["status"] == "COMPLETE"
+    assert store.state("ACTIVITY", "quote")["status"] == "COMPLETE"
+    for dataset in TABLES:
+        assert store.log.index((dataset, "write")) < store.log.index((dataset, "COMPLETE"))
+    old = list(store.rows.values())
+    factory = Mock(side_effect=AssertionError("unnecessary authentication"))
+    assert RawHarvester(store, factory).run(("XYZ",), DAY, DAY) == 0
+    factory.assert_not_called()
+    assert list(store.rows.values()) == old and not list(tmp_path.iterdir())
+
+
+def test_unknown_clock_preserves_events_and_only_rechecks_when_evidence_changes(monkeypatch):
+    store = MemoryStore()
+    assert run(store, client(), RawSettings()) == 1
+    assert store.state("EVENT")["status"] == store.state("ALL")["status"] == "PARTIAL"
+    assert store.batches["EVENT"][0]["clock_source"][0] == "UNKNOWN"
+    api = client()
+    assert run(store, api, RawSettings()) == 1
+    api.option_history_quote.assert_not_called()
+    monkeypatch.setattr(RawSDK, "QUOTE_CLOCK", SYNTHETIC_CLOCK)
+    assert run(store, api) == 0
+    assert all(c.kwargs["interval"] == "tick" for c in api.option_history_quote.call_args_list)
+    api.option_history_ohlc.assert_not_called()
+    api.option_history_open_interest.assert_not_called()
+
+
+def test_failed_write_is_retried_in_memory_then_only_failed_leaf_refetched(monkeypatch, known_clock):
+    monkeypatch.setattr("theta_harvest.raw_writer.time.sleep", lambda seconds: None)
+    store, api = MemoryStore(), client()
+    store.fail = "IV"
+    assert run(store, api) == 1
+    assert store.log.count(("IV", "write")) == 5
+    assert store.state("IV")["retry_count"] == store.state("ALL")["retry_count"] == 4
+    assert store.state("IV")["status"] == "FAILED"
+    assert store.state("ALL")["status"] == "PARTIAL"
+    assert api.option_history_greeks_implied_volatility.call_count == 1
+    store.fail = None
+    again = client()
+    assert run(store, again) == 0
+    again.option_history_greeks_implied_volatility.assert_called_once()
+    again.option_list_contracts.assert_not_called()
+    again.option_history_quote.assert_not_called()
+    again.option_history_open_interest.assert_not_called()
+    again.option_history_ohlc.assert_not_called()
+
+
+def test_pending_oi_stays_open_until_report_arrives(known_clock):
+    store, api = MemoryStore(), client()
+    api.option_history_open_interest.return_value = pl.DataFrame()
+    assert run(store, api) == 1
+    assert store.state("OI")["status"] == store.state("ALL")["status"] == "PENDING_OI"
+    assert "OI" not in store.batches
+    assert run(store, client()) == 0
+    assert store.state("OI")["status"] == "COMPLETE"
+
+
+def test_split_on_size_limit_reuses_successful_direction(known_clock):
+    store, api = MemoryStore(), client()
+    good = api.option_history_ohlc.return_value
+
+    def split(right, **kw):
+        if right == "both":
+            raise ResponseTooLarge()
+        if right == "put":
+            raise ValueError("broken response")
+        return good
+
+    api.option_history_ohlc.side_effect = split
+    assert run(store, api) == 1
+    assert store.state("BAR", "call")["status"] == "COMPLETE"
+    api = client()
+    api.option_history_ohlc.return_value = pl.DataFrame()
+    assert run(store, api) == 0
+    api.option_history_ohlc.assert_called_once()
+    assert api.option_history_ohlc.call_args.kwargs["right"] == "put"
+
+
+def test_empty_quote_with_known_activity_is_not_success():
+    store, api = MemoryStore(), client()
+    api.option_history_quote.side_effect = None
+    api.option_history_quote.return_value = pl.DataFrame()
+    assert run(store, api) == 1
+    assert store.state("QUOTE")["status"] == store.state("EVENT")["status"] == "PARTIAL"
+
+
+def test_cli_uses_existing_tables_only_and_rejects_force(monkeypatch, tmp_path, known_clock, lark_messages):
+    store = MemoryStore()
+    assert run(store, client()) == 0
+    config = tmp_path / "config.toml"
+    config.write_text(
+        Path("config.example.toml").read_text(encoding="utf-8").replace(
+            '["NVDA", "AAPL", "CBRS", "NBIS"]', '["XYZ"]'
+        ),
+        encoding="utf-8",
+    )
+    args = ["--storage", "clickhouse", "--dataset", "all", "--start-date", str(DAY), "--end-date", str(DAY),
+            "--config", str(config)]
+    monkeypatch.setattr(raw_storage, "RawStorage", lambda _: store)
+    never = Mock(side_effect=AssertionError("unexpected external call"))
+    monkeypatch.setattr(cli, "ThetaClient", never)
+    monkeypatch.setattr(cli, "ClickHouseStorage", never)
+    monkeypatch.setattr(cli.LarkNotifier, "notify_error", never)
+    assert cli.main(args) == 0
+    assert store.log[-1] == "close"
+    assert cli.main([*args, "--force"]) == 2
+    assert len(lark_messages) == 1 and "已跳过 7 项" in lark_messages[0]
+    never.assert_not_called()
+
+
+def test_manual_clock_values_are_ignored_and_cannot_override_the_feed():
+    options = RawSettings.parse({"clock_source": "SIP", "clock_evidence": "manual"})
+    assert options == RawSettings()
+    store = MemoryStore()
+    assert run(store, client(), options) == 1
+    assert store.state("EVENT", "DAY")["status"] == "PARTIAL"
+    assert store.batches["EVENT"][0]["clock_source"][0] == "UNKNOWN"
+    assert "manual" not in store.batches["EVENT"][0]["clock_evidence"][0]
+
+
+def test_historical_symbols():
+    config = RawSettings.parse({"symbol_history": [
+        {"ticker": "XYZ", "start": DAY, "end": DAY, "symbol": "OLD"}
+    ]})
+    assert config.symbol("XYZ", DAY) == "OLD"
+    assert config.symbol("XYZ", REPORT) == "XYZ"
+
+
+def test_raw_cli_first_run_and_skip_with_only_connection_settings(monkeypatch, tmp_path, known_clock, lark_messages):
+    config = tmp_path / "config.toml"
+    config.write_text(
+        'api_key = "fake-key"\nsymbols = ["XYZ"]\n'
+        '[clickhouse]\nhost = "example.invalid"\nport = 9000\nuser = "u"\npassword = "fake-pass"\n'
+        '[lark]\nwebhook_url = "https://example.invalid/"\n',
+        encoding="utf-8",
+    )
+    store, api = MemoryStore(), client()
+    auth = Mock(return_value=api)
+    error = Mock(side_effect=AssertionError("unexpected error notification"))
+    monkeypatch.setattr(cli.LarkNotifier, "notify_error", error)
+    monkeypatch.setattr(raw_storage, "RawStorage", lambda cfg: store)
+    monkeypatch.setattr(cli, "ThetaClient", auth)
+    args = ["--config", str(config), "--storage", "clickhouse", "--dataset", "all",
+            "--start-date", str(DAY), "--end-date", str(DAY)]
+    assert cli.main(args) == 0
+    assert cli.main(args) == 0
+    auth.assert_called_once()
+    api.close.assert_called_once()
+    assert len(lark_messages) == 2
+    assert "成功 7 项" in lark_messages[0] and "总耗时" in lark_messages[0]
+    assert "已跳过 7 项" in lark_messages[1] and "成功 0 项" in lark_messages[1]
+    assert store.log.count("close") == 2
+    assert set(store.batches) == set(TABLES)
+    assert list(tmp_path.iterdir()) == [config]
+
+
+def test_cli_reports_mixed_results_and_root_cause(monkeypatch, tmp_path, lark_messages):
+    config = tmp_path / "config.toml"
+    config.write_text(
+        'api_key = "fake-key"\nsymbols = ["XYZ"]\n'
+        '[clickhouse]\nhost = "example.invalid"\nport = 9000\nuser = "u"\npassword = "fake-pass"\n'
+        '[lark]\nwebhook_url = "https://example.invalid/"\n',
+        encoding="utf-8",
+    )
+    store, api = MemoryStore(), client()
+    api.option_history_ohlc.side_effect = TimeoutError("upstream timeout fake-key fake-pass")
+    api.option_history_open_interest.return_value = pl.DataFrame()
+    monkeypatch.setattr("theta_harvest.raw_sdk.sleep", lambda _: None)
+    monkeypatch.setattr(raw_storage, "RawStorage", lambda _: store)
+    monkeypatch.setattr(cli, "ThetaClient", Mock(return_value=api))
+    args = ["--config", str(config), "--dataset", "all", "--start-date", str(DAY), "--end-date", str(DAY)]
+    assert cli.main(args) == 1
+    assert len(lark_messages) == 2
+    alert, summary = lark_messages
+    assert "harvest error" in alert and "采集汇总" in summary
+    assert "成功 4 项" in summary and "失败 1、部分完成 1、等待 OI 1" in summary
+    assert f"失败 | XYZ BAR | {DAY}" in summary and f"{EXP}/both" in summary
+    assert "option_history_ohlc" in summary and "TimeoutError: upstream timeout" in summary
+    assert "CLOCK_UNKNOWN" in summary and "PENDING_OI" in summary
+    assert "fake-key" not in summary and "fake-pass" not in summary
+
+
+def test_report_day_symbol_change_queries_both_roots(known_clock):
+    store, api = MemoryStore(), client()
+    options = RawSettings(symbol_history=(
+        {"ticker": "XYZ", "symbol": "NEW", "start": REPORT, "end": REPORT},
+    ))
+    assert run(store, api, options) == 0
+    assert {c.kwargs["symbol"] for c in api.option_history_open_interest.call_args_list} == {"XYZ", "NEW"}
+    assert store.state("OI")["row_count"] == 1
+
+
+def test_incomplete_discovery_cannot_commit_day_even_if_all_known_shards_succeeded(known_clock):
+    store, api = MemoryStore(), client()
+    api.option_list_dates.side_effect = ValueError("unavailable")
+    assert run(store, api) == 1
+    assert store.state("ALL")["status"] == "PARTIAL"
+    assert set(store.batches) == set(TABLES)
+    recovered = client()
+    assert run(store, recovered) == 0
+    recovered.option_history_quote.assert_not_called()
+
+
+def test_previously_empty_trade_list_reopens_when_activity_becomes_available(monkeypatch):
+    store, api = MemoryStore(), client()
+    quote = api.option_list_contracts.return_value
+    api.option_list_contracts.side_effect = lambda request_type, **kw: (
+        quote if request_type == "quote" else pl.DataFrame()
+    )
+    api.option_list_dates.side_effect = lambda request_type, **kw: (
+        pl.DataFrame({"date": [DAY]}) if request_type == "quote" else pl.DataFrame()
+    )
+    api.option_history_ohlc.return_value = pl.DataFrame()
+    assert run(store, api, RawSettings()) == 1
+    assert store.state("ACTIVITY", "trade")["status"] == store.state("BAR")["status"] == "NO_DATA"
+    monkeypatch.setattr(RawSDK, "QUOTE_CLOCK", SYNTHETIC_CLOCK)
+    recovered = client()
+    assert run(store, recovered) == 0
+    recovered.option_history_ohlc.assert_called_once()
+    assert store.state("ACTIVITY", "trade")["status"] == store.state("BAR")["status"] == "COMPLETE"
+
+
+def test_failed_second_batch_does_not_confirm_whole_shard(monkeypatch, known_clock):
+    monkeypatch.setattr("theta_harvest.raw_writer.time.sleep", lambda seconds: None)
+    monkeypatch.setattr("theta_harvest.raw_pipeline.BatchWriter",
+                        lambda storage: BatchWriter(storage, batch_rows=1))
+    store, api = MemoryStore(), client()
+    iv = api.option_history_greeks_implied_volatility.return_value
+    both = pl.concat([iv, iv.with_columns(pl.col("timestamp") + pl.duration(minutes=1))])
+    api.option_history_greeks_implied_volatility.return_value = both
+    write = store.write_batch
+
+    def fail_second(dataset, frame):
+        if dataset == "IV" and store.batches["IV"]:
+            raise TimeoutError("second batch")
+        write(dataset, frame)
+
+    store.write_batch = fail_second
+    assert run(store, api) == 1
+    assert len(store.batches["IV"]) == 1
+    assert store.state("IV")["status"] == "FAILED"
+    assert ("IV", "COMPLETE") not in store.log
+    store.write_batch = write
+    recovered = client()
+    recovered.option_history_greeks_implied_volatility.return_value = both
+    assert run(store, recovered) == 0
+    assert store.state("IV")["row_count"] == 2
+    recovered.option_history_quote.assert_not_called()
+
+
+def test_large_oi_report_falls_back_to_side_expiration_and_strike(known_clock):
+    store, api = MemoryStore(), client()
+    valid = api.option_history_open_interest.return_value
+    api.option_list_strikes.return_value = pl.DataFrame({"strike": [10.0]})
+
+    def report(right, expiration, strike, **kwargs):
+        if right == "put":
+            return pl.DataFrame()
+        if strike == "*":
+            raise ResponseTooLarge()
+        assert (expiration, right, strike) == (EXP, "call", "10.0")
+        return valid
+
+    api.option_history_open_interest.side_effect = report
+    assert run(store, api) == 0
+    assert store.state("OI")["row_count"] == 1
+    assert api.option_history_open_interest.call_count == 5
+
+
+def test_progress_retry_does_not_reinsert_or_refetch_data(monkeypatch, known_clock):
+    monkeypatch.setattr("theta_harvest.raw_writer.time.sleep", lambda seconds: None)
+    store, api = MemoryStore(), client()
+    save = store.save_progress
+    attempts = []
+
+    def flaky_progress(row):
+        if row["dataset"] == "IV" and row["shard_key"] != "DAY":
+            attempts.append(row["status"])
+            if len(attempts) == 1:
+                raise TimeoutError("progress lost")
+        save(row)
+
+    store.save_progress = flaky_progress
+    assert run(store, api) == 0
+    assert attempts == ["COMPLETE", "COMPLETE"]
+    assert len(store.batches["IV"]) == 1
+    api.option_history_greeks_implied_volatility.assert_called_once()
+
+
+def test_interrupted_event_restarts_from_open_and_preserves_earlier_datasets(known_clock):
+    store, api = MemoryStore(), client()
+    quote = api.option_history_quote.side_effect
+
+    def interrupted(**kwargs):
+        if kwargs["interval"] == "tick" and kwargs["start_time"] == time(11):
+            raise ValueError("interrupted")
+        return quote(**kwargs)
+
+    api.option_history_quote.side_effect = interrupted
+    assert run(store, api) == 1
+    assert store.state("EVENT")["status"] == "FAILED"
+    assert store.batches["EVENT"][0].height == 1
+    recovered = client()
+    assert run(store, recovered) == 0
+    first = recovered.option_history_quote.call_args_list[0].kwargs
+    assert (first["interval"], first["start_time"]) == ("tick", time(9, 30))
+    assert store.state("EVENT")["row_count"] == 8
+    recovered.option_history_ohlc.assert_not_called()
+
+
+def test_newly_discovered_contract_invalidates_only_matching_history():
+    store, api = MemoryStore(), client()
+    activity = api.option_list_contracts.return_value
+    api.option_list_contracts.side_effect = lambda request_type, **kw: (
+        activity if request_type == "trade" else pl.DataFrame()
+    )
+    assert run(store, api) == 1
+    assert store.state("ACTIVITY", "quote")["status"] == "PARTIAL"
+    assert store.state("QUOTE")["status"] == "COMPLETE"
+
+    recovered = client()
+    recovered.option_list_contracts.return_value = pl.concat([
+        activity, activity.with_columns(pl.lit(20.0).alias("strike"))
+    ])
+    assert run(store, recovered) == 1
+    assert store.state("QUOTE")["status"] == "PARTIAL"
+    assert "MISSING_QUOTE_CONTRACTS=1" in store.state("QUOTE")["last_error"]
+    assert store.state("ALL")["status"] == "PARTIAL"
+    recovered.option_history_ohlc.assert_not_called()
+
+
+@pytest.fixture
+def report_morning(monkeypatch):
+    class Morning(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.combine(REPORT, time(6), EASTERN).astimezone(tz)
+
+    monkeypatch.setattr("theta_harvest.raw_pipeline.datetime", Morning)
+
+
+def test_no_known_contracts_on_report_morning_does_not_skip_late_oi(report_morning, known_clock):
+    store, api = MemoryStore(), client()
+    api.option_list_contracts.return_value = pl.DataFrame()
+    api.option_list_dates.return_value = pl.DataFrame()
+    api.option_history_open_interest.return_value = pl.DataFrame()
+    assert run(store, api) == 1
+    assert store.state("ALL")["status"] == "PENDING_OI"
+    recovered = client()
+    assert run(store, recovered) == 0
+    recovered.option_history_open_interest.assert_called_once()
+
+
+def test_incomplete_morning_report_keeps_wildcard_discovery_open(report_morning):
+    store, api = MemoryStore(), client()
+    extra_exp = date(2020, 1, 24)
+    api.option_list_expirations.return_value = pl.DataFrame({"expiration": [EXP, extra_exp]})
+    report = api.option_history_open_interest.return_value
+    api.option_history_open_interest.side_effect = lambda expiration, **kw: (
+        report if expiration == "*" else pl.DataFrame()
+    )
+    for method in (api.option_history_quote, api.option_history_greeks_all,
+                   api.option_history_greeks_implied_volatility, api.option_history_ohlc):
+        original = method.side_effect or (lambda frame=method.return_value, **kw: frame)
+        method.side_effect = lambda expiration, source=original, **kw: (
+            source(**kw) if expiration == EXP else pl.DataFrame()
+        )
+    assert run(store, api) == 1
+    states = [r["status"] for r in store.rows.values() if r["dataset"] == "OI" and r["shard_key"] != "DAY"]
+    assert states == ["PENDING_OI", "PENDING_OI"]
+    api.option_history_open_interest.reset_mock()
+    assert run(store, api) == 1
+    assert api.option_history_open_interest.call_args_list[0].kwargs["expiration"] == "*"
+
+
+def test_expired_on_position_day_does_not_fabricate_oi_or_wait_forever(known_clock):
+    store, api = MemoryStore(), client()
+    api.option_list_expirations.return_value = pl.DataFrame({"expiration": [DAY]})
+    api.option_history_open_interest.return_value = pl.DataFrame()
+    for method in (api.option_list_contracts, api.option_history_greeks_all,
+                   api.option_history_greeks_implied_volatility, api.option_history_ohlc):
+        method.return_value = method.return_value.with_columns(pl.lit(str(DAY)).alias("expiration"))
+    original = api.option_history_quote.side_effect
+
+    def quote(**kwargs):
+        frame = original(**kwargs)
+        return frame.with_columns(pl.lit(str(DAY)).alias("expiration")) if frame.height else frame
+
+    api.option_history_quote.side_effect = quote
+    assert run(store, api) == 0
+    assert "OI" not in store.batches
+    assert store.state("OI")["status"] == "NO_DATA"
+    assert store.state("OI")["last_error"] == "NO_MESSAGE_AFTER_EXPIRY"
+    assert api.option_history_open_interest.call_count == 2
+
+
+def selected(store, api, *names):
+    return RawHarvester(
+        store, lambda: RawSDK(api), datasets=frozenset(names), workers=2
+    ).run(("XYZ",), DAY, DAY)
+
+
+@pytest.mark.parametrize("dataset", TABLES)
+def test_single_dataset_only_writes_its_own_table_and_progress(dataset, known_clock):
+    store, api = MemoryStore(), client()
+    assert selected(store, api, dataset) == 0
+    assert store.validated == {dataset}
+    assert set(store.batches) == {dataset}
+    assert {row["dataset"] for row in store.rows.values()} == {dataset}
+    marker = store.state(dataset, "DAY")
+    assert marker["data_date"] == DAY and marker["status"] == "COMPLETE"
+    assert marker["row_count"] == sum(part.height for part in store.batches[dataset])
+    history = {name for name, _, _ in api.method_calls if name.startswith("option_history_")}
+    assert history == (set() if dataset == "ACTIVITY" else {HISTORY_METHODS[dataset]})
+    if dataset in ("QUOTE", "EVENT"):
+        intervals = {call.kwargs["interval"] for call in api.option_history_quote.call_args_list}
+        assert intervals == ({"tick"} if dataset == "EVENT" else {"1m"})
+    if dataset == "OI":
+        api.option_list_contracts.assert_not_called()
+        assert store.state("OI")["data_date"] == REPORT
+    else:
+        api.calendar_on_date.assert_called_once_with(date=DAY)
+        kinds = {call.kwargs["request_type"] for call in api.option_list_contracts.call_args_list}
+        assert kinds == ({"trade", "quote"} if dataset == "ACTIVITY"
+                         else {"trade"} if dataset == "BAR" else {"quote"})
+    never = Mock(side_effect=AssertionError("unnecessary authentication"))
+    assert RawHarvester(store, never, datasets=frozenset({dataset})).run(
+        ("XYZ",), DAY, DAY
+    ) == 0
+    never.assert_not_called()
+
+
+def test_expanding_and_reordering_selection_reuses_independent_days(known_clock):
+    store = MemoryStore()
+    assert selected(store, client(), "QUOTE") == 0
+    first = store.state("QUOTE", "DAY").copy()
+    api = client()
+    assert selected(store, api, "IV", "QUOTE") == 0
+    api.option_history_quote.assert_not_called()
+    api.option_history_greeks_implied_volatility.assert_called_once()
+    assert set(store.batches) == {"QUOTE", "IV"}
+    assert store.state("QUOTE", "DAY") == first
+    again = client()
+    assert selected(store, again, "QUOTE", "IV") == 0
+    assert again.method_calls == []
+    assert "ALL" not in {r["dataset"] for r in store.rows.values()}
+    rest = client()
+    assert run(store, rest) == 0
+    rest.option_history_greeks_implied_volatility.assert_not_called()
+    assert all(c.kwargs["interval"] == "tick" for c in rest.option_history_quote.call_args_list)
+    assert set(store.batches) == set(TABLES)
+    assert store.state("ALL")["row_count"] == sum(store.state(k, "DAY")["row_count"] for k in TABLES)
+
+
+def test_unconfirmed_oi_or_event_does_not_reopen_quote():
+    store, api = MemoryStore(), client()
+    api.option_history_open_interest.return_value = pl.DataFrame()
+    assert selected(store, api, "QUOTE", "OI", "EVENT") == 1
+    assert store.state("OI", "DAY")["status"] == "PENDING_OI"
+    assert store.state("EVENT", "DAY")["status"] == "PARTIAL"
+    assert store.state("QUOTE", "DAY")["status"] == "COMPLETE"
+    again = client()
+    assert selected(store, again, "QUOTE") == 0
+    assert again.method_calls == []
+    assert selected(store, again, "OI", "QUOTE") == 0
+    again.option_history_quote.assert_not_called()
+    again.option_list_contracts.assert_not_called()
+
+
+def test_dataset_discovery_failure_does_not_block_other_side():
+    store, api = MemoryStore(), client()
+
+    def dates(request_type, **kw):
+        if request_type == "trade":
+            raise ValueError("trade list not ready")
+        return pl.DataFrame({"date": [DAY]})
+
+    api.option_list_dates.side_effect = dates
+    assert selected(store, api, "QUOTE", "BAR") == 1
+    assert store.state("QUOTE", "DAY")["status"] == "COMPLETE"
+    assert store.state("BAR", "DAY")["status"] == "PARTIAL"
+    assert set(store.batches) == {"QUOTE", "BAR"}
+
+
+def test_cli_accepts_mixed_case_repeated_names_and_infers_clickhouse(monkeypatch, tmp_path, lark_messages):
+    store, api = MemoryStore(), client()
+    config = tmp_path / "example.toml"
+    config.write_text(
+        Path("config.example.toml").read_text(encoding="utf-8").replace(
+            '["NVDA", "AAPL", "CBRS", "NBIS"]', '["XYZ"]'
+        ), encoding="utf-8",
+    )
+    monkeypatch.setattr(raw_storage, "RawStorage", lambda cfg: store)
+    monkeypatch.setattr(cli, "ThetaClient", Mock(return_value=api))
+    never = Mock(side_effect=AssertionError("unexpected legacy route or network operation"))
+    monkeypatch.setattr(cli, "ClickHouseStorage", never)
+    monkeypatch.setattr(cli.LarkNotifier, "notify_error", never)
+    args = ["--config", str(config), "--start-date", str(DAY), "--end-date", str(DAY),
+            "--dataset", "IV,qUoTe", "ohlc", "--dataset", "bar"]
+    assert cli.main(args) == 0
+    assert len(lark_messages) == 1 and "成功 3 项" in lark_messages[0]
+    assert "BAR, IV, QUOTE" in lark_messages[0] and "EVENT" not in lark_messages[0]
+    assert set(store.batches) == {"BAR", "IV", "QUOTE"}
+    api.option_history_ohlc.assert_called_once()
+    never.assert_not_called()
+
+
+@pytest.mark.parametrize("options", [
+    ["--dataset", "quote", "--storage", "csv"], ["--dataset", "quote", "--force"],
+    ["--dataset", "all", "bar"], ["--dataset", "unknown"], ["--dataset", "iv,,bar"],
+])
+def test_invalid_dataset_options_rejected_before_config_or_network(monkeypatch, options):
+    never = Mock(side_effect=AssertionError("unexpected configuration access"))
+    monkeypatch.setattr(cli, "load_config", never)
+    assert cli.main(["--start-date", str(DAY), "--end-date", str(DAY), *options]) == 2
+    never.assert_not_called()
+
+
+def test_report_calendar_failure_only_blocks_oi():
+    store, api = MemoryStore(), client()
+    calendar = api.calendar_on_date.side_effect
+
+    def get_session(date):
+        if date != DAY:
+            raise ValueError("no report calendar")
+        return calendar(date)
+
+    api.calendar_on_date.side_effect = get_session
+    assert selected(store, api, "OI", "QUOTE") == 1
+    assert store.state("OI", "DAY")["status"] == "PARTIAL"
+    assert store.state("QUOTE", "DAY")["status"] == "COMPLETE"
+    assert set(store.batches) == {"QUOTE"}
+    api.option_history_open_interest.assert_not_called()
+
+
+def test_separately_completed_datasets_can_build_aggregate_without_authentication(known_clock):
+    store = MemoryStore()
+    assert selected(store, client(), "QUOTE", "BAR", "IV", "GREEKS") == 0
+    assert selected(store, client(), "ACTIVITY", "OI", "EVENT") == 0
+    assert all(r["dataset"] != "ALL" for r in store.rows.values())
+    never = Mock(side_effect=AssertionError("unexpected authentication"))
+    assert RawHarvester(store, never).run(("XYZ",), DAY, DAY) == 0
+    never.assert_not_called()
+    assert store.state("ALL")["status"] == "COMPLETE"
+
+
+def test_event_clock_change_invalidates_stale_full_day_without_reopening_minutes(known_clock, monkeypatch):
+    store = MemoryStore()
+    assert run(store, client()) == 0
+    with monkeypatch.context() as patch:
+        patch.setattr(RawSDK, "QUOTE_CLOCK", ("UNKNOWN", ""))
+        assert selected(store, client(), "EVENT") == 1
+    assert store.state("ALL")["status"] == "PARTIAL"
+    again = client()
+    assert run(store, again) == 0
+    assert again.option_history_quote.call_count > 0
+    assert {c.kwargs["interval"] for c in again.option_history_quote.call_args_list} == {"tick"}
+    again.option_history_ohlc.assert_not_called()
+    again.option_history_open_interest.assert_not_called()

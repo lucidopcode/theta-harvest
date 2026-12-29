@@ -16,6 +16,8 @@ from uuid import uuid4
 import polars as pl
 from thetadata.errors import NoDataFoundError
 
+from .run_summary import exception_reason
+
 
 LOGGER = logging.getLogger(__name__)
 
@@ -33,6 +35,14 @@ class FailedRequest:
     expiration: date | None = None
     data_date: date | None = None
     error: str = ""
+    cause: str = field(default="", repr=False, compare=False)
+
+    @classmethod
+    def from_exception(
+        cls, operation: str, symbol: str, exc: BaseException,
+        expiration: date | None = None, data_date: date | None = None,
+    ) -> FailedRequest:
+        return cls(operation, symbol, expiration, data_date, str(exc), exception_reason(exc))
 
 
 @dataclass
@@ -346,8 +356,26 @@ class ThetaOptionHarvester:
         self.client = client
         self.output_dir = output_dir
         self.notifier = notifier
+        self.summary = getattr(notifier, "summary", None)
         self.max_concurrent_requests = max_concurrent_requests
         self.output_dir.mkdir(parents=True, exist_ok=True)
+
+    def _record_failed_days(
+        self, symbol: str, pending: set[date], failures: list[FailedRequest]
+    ) -> None:
+        if self.summary is None or not failures:
+            return
+        reasons: dict[date, list[str]] = {}
+        for failure in failures:
+            expiry = f" expiration={failure.expiration}" if failure.expiration else ""
+            reason = f"{failure.operation}{expiry}: {failure.cause or failure.error}"
+            # Discovery failures affect only requested days through this expiration.
+            days = pending if failure.data_date is None else (failure.data_date,)
+            for day in days:
+                if day in pending and (failure.expiration is None or day <= failure.expiration):
+                    reasons.setdefault(day, []).append(reason)
+        for day, details in sorted(reasons.items()):
+            self.summary.record(symbol, day, "CHAIN", "FAILED", reasons=details)
 
     def _notify_error(
         self, operation: str, context: str, exc: BaseException
@@ -525,11 +553,11 @@ class ThetaOptionHarvester:
                 continue
             except Exception as exc:
                 result.failures.append(
-                    FailedRequest(
+                    FailedRequest.from_exception(
                         f"option_list_dates:{request_type}",
                         symbol,
+                        exc,
                         expiration=expiration,
-                        error=str(exc),
                     )
                 )
                 return []
@@ -583,12 +611,12 @@ class ThetaOptionHarvester:
                 continue
             except Exception as exc:
                 result.failures.append(
-                    FailedRequest(
+                    FailedRequest.from_exception(
                         f"option_history_{name}",
                         symbol,
+                        exc,
                         expiration=expiration,
                         data_date=data_date,
-                        error=str(exc),
                     )
                 )
                 return None
@@ -605,12 +633,12 @@ class ThetaOptionHarvester:
             LOGGER.error("拼接失败 (%s)\n%s", context, traceback.format_exc())
             self._notify_error("merge_history", context, exc)
             result.failures.append(
-                FailedRequest(
+                FailedRequest.from_exception(
                     "merge_history",
                     symbol,
+                    exc,
                     expiration=expiration,
                     data_date=data_date,
-                    error=str(exc),
                 )
             )
             return None
