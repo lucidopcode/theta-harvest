@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from datetime import date, datetime, time, timezone
-import logging
 from zoneinfo import ZoneInfo
 
 import polars as pl
@@ -11,8 +10,8 @@ import polars as pl
 from .raw_storage import COLUMNS, EVENT_CANDIDATE_FIELDS, KEYS
 
 
-LOGGER = logging.getLogger(__name__)
 EASTERN = ZoneInfo("America/New_York")
+OPEN = time(9, 30)
 EVENT_CUTS = tuple(time(hour, 30) for hour in range(10, 16)) + (time(15, 45), time(16))
 _UTC_MS = pl.Datetime("ms", "UTC")
 _DERIVED = {
@@ -54,13 +53,6 @@ _MEASURES = {
 
 def quality_counts(frame: pl.DataFrame) -> dict[str, int]:
     """Count cells, including all-null SDK columns, without treating keys or PIT as measures."""
-    if "tie_candidates" in frame.columns and frame["tie_candidates"].list.len().sum():
-        # Count the actual source values, not the unresolved row's empty quote fields.
-        tied = pl.col("tie_candidates").list.len() > 0
-        frame = pl.concat([
-            frame.filter(~tied).select(EVENT_CANDIDATE_FIELDS),
-            pl.concat(frame.filter(tied)["tie_candidates"]).struct.unnest(),
-        ])
     measures = [name for name in frame.columns if name in _MEASURES]
     if frame.is_empty() or not measures:
         return {"null_values": 0, "nan_values": 0, "zero_values": 0}
@@ -114,7 +106,7 @@ def normalize(
     request_type: str = "",
     position_date: date | None = None,
 ) -> pl.DataFrame:
-    """Normalize one complete response. EVENT retains all tick candidates until a cut."""
+    """Normalize one complete response. EVENT expects one quote per contract at a cut."""
     table = "QUOTE" if dataset == "EVENT" else dataset
     if frame.is_empty() and not frame.columns:
         return _empty(table)
@@ -156,90 +148,36 @@ def normalize(
     if result.select(invalid.any()).item():
         bad = result.filter(invalid).select(KEYS[table]).row(0, named=True)
         raise ValueError(f"{dataset} 非法业务键 {bad}")
-    if dataset == "EVENT":
-        return result
-    if result.select(KEYS[table]).is_duplicated().any():
+    keys = _CONTRACT if dataset == "EVENT" else KEYS[table]
+    if result.select(keys).is_duplicated().any():
         result = result.unique(maintain_order=True)
-        duplicates = result.select(KEYS[table]).is_duplicated()
+        duplicates = result.select(keys).is_duplicated()
         if duplicates.any():
-            key = result.filter(duplicates).select(KEYS[table]).row(0, named=True)
+            key = result.filter(duplicates).select(keys).row(0, named=True)
             raise ValueError(f"{dataset} 同键异值 {key}")
     return result
 
 
-class EventAccumulator:
-    """Retain only the most recent distinct candidates per contract and unconsumed cut."""
-
-    def __init__(
-        self, ticker: str, data_date: date, *, clock_source: str = "UNKNOWN", clock_evidence: str = ""
-    ) -> None:
-        if clock_source not in {"SIP", "PARTICIPANT", "UNKNOWN"}:
-            raise ValueError(f"无效的 clock_source {clock_source!r}")
-        if clock_source != "UNKNOWN" and not clock_evidence.strip():
-            raise ValueError("已知 clock_source 必须提供 clock_evidence")
-        self.ticker = ticker
-        self.data_date = data_date
-        self.clock_source = clock_source
-        self.clock_evidence = clock_evidence.strip() or (
-            "ThetaData option_history_quote(interval=tick): OPRA NBBO, timestamp clock unspecified"
-        )
-        self.issues: list[str] = []
-        self._cuts = pl.Series(
-            [datetime.combine(data_date, at, EASTERN).astimezone(timezone.utc) for at in EVENT_CUTS],
-            dtype=_UTC_MS,
-        )
-        self._latest = _empty("QUOTE")
-
-    def feed(self, frame: pl.DataFrame) -> None:
-        ticks = normalize("EVENT", frame, ticker=self.ticker, data_date=self.data_date)
-        if ticks.is_empty():
-            return
-        local_day = pl.col("timestamp").dt.convert_time_zone(EASTERN.key).dt.date()
-        if ticks.select((local_day != self.data_date).any()).item():
-            raise ValueError(f"EVENT 存在非 {self.data_date} 美东交易日的 tick")
-        # side=right defers a tick exactly at a cut until the next one.
-        bucket = pl.lit(self._cuts).search_sorted(pl.col("timestamp"), side="right")
-        combined = pl.concat([self._latest, ticks])
-        self._latest = combined.filter(
-            pl.col("timestamp") == pl.col("timestamp").max().over(*_CONTRACT, bucket)
-        ).unique()
-
-    def contracts_since(self, start: datetime) -> set[tuple[float, str]]:
-        recent = self._latest.filter(pl.col("timestamp") >= start.astimezone(timezone.utc))
-        return set(recent.select("strike", "right").iter_rows())
-
-    def cut(self, cut_utc: datetime) -> pl.DataFrame:
-        if cut_utc.tzinfo is None or cut_utc.astimezone(EASTERN).date() != self.data_date:
-            raise ValueError("EVENT 截点必须有时区且属于当前美东交易日")
-        cut_utc = cut_utc.astimezone(timezone.utc)
-        before = pl.col("timestamp") < cut_utc
-        prior = self._latest.filter(before)
-        if prior.is_empty():
-            LOGGER.info("NO_PRIOR_QUOTE ticker=%s cut=%s", self.ticker, cut_utc)
-            return _empty("EVENT")
-        last = prior.filter(pl.col("timestamp") == pl.col("timestamp").max().over(_CONTRACT))
-        self._latest = pl.concat([last, self._latest.filter(~before)])
-        tied = last.select(_CONTRACT).is_duplicated()
-        resolved = last.filter(~tied).with_columns(
-            pl.lit([], dtype=_dtype("tie_candidates")).alias("tie_candidates")
-        )
-        if tied.any():
-            # Keep a whole tie under one replacement key. Array order is not market order.
-            conflict = last.filter(tied).sort(EVENT_CANDIDATE_FIELDS)
-            groups = conflict.group_by(*_CONTRACT, "timestamp").agg(
-                pl.struct(EVENT_CANDIDATE_FIELDS).alias("tie_candidates")
-            ).with_columns(
-                pl.lit(0, dtype=pl.UInt64).alias("available_at"),
-                pl.lit("UNKNOWN").alias("availability_type"),
-            )
-            self.issues.append(
-                f"TIE_UNRESOLVED cut={cut_utc.astimezone(EASTERN):%H:%M} "
-                f"contracts={groups.height} candidates={conflict.height}"
-            )
-            # No individual quote is authoritative when the last millisecond is tied.
-            resolved = pl.concat([resolved, groups], how="diagonal")
-        return resolved.with_columns(
-            pl.lit(cut_utc, dtype=_UTC_MS).alias("cut_at_utc"),
-            pl.lit(self.clock_source).alias("clock_source"),
-            pl.lit(self.clock_evidence).alias("clock_evidence"),
-        ).select(COLUMNS["EVENT"])
+def event_snapshot(
+    frame: pl.DataFrame, *, ticker: str, data_date: date, cut: time,
+    clock_source: str = "UNKNOWN", clock_evidence: str = "",
+) -> pl.DataFrame:
+    """Use only the point response for this cut, preserving the reported quote time."""
+    if clock_source not in {"SIP", "PARTICIPANT", "UNKNOWN"}:
+        raise ValueError(f"无效的 clock_source {clock_source!r}")
+    if clock_source != "UNKNOWN" and not clock_evidence.strip():
+        raise ValueError("已知 clock_source 必须提供 clock_evidence")
+    quotes = normalize("EVENT", frame, ticker=ticker, data_date=data_date)
+    if quotes.is_empty():
+        return _empty("EVENT")
+    start = datetime.combine(data_date, OPEN, EASTERN)
+    stop = datetime.combine(data_date, cut, EASTERN)
+    if quotes["timestamp"].min() < start or quotes["timestamp"].max() >= stop:
+        raise ValueError(f"EVENT 单点报价超出请求窗口: {data_date} [{OPEN}, {cut}) ET")
+    evidence = clock_evidence.strip() or "ThetaData option_at_time_quote: timestamp clock unspecified"
+    return quotes.with_columns(
+        pl.lit(stop.astimezone(timezone.utc), dtype=_UTC_MS).alias("cut_at_utc"),
+        pl.lit(clock_source).alias("clock_source"),
+        pl.lit(evidence).alias("clock_evidence"),
+        pl.lit([], dtype=_dtype("tie_candidates")).alias("tie_candidates"),
+    ).select(COLUMNS["EVENT"])

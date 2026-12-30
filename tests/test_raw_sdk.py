@@ -1,5 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date, datetime, time, timedelta, timezone
+from datetime import date, time, timedelta
 from unittest.mock import MagicMock, Mock
 
 import grpc
@@ -25,12 +25,11 @@ def test_history_uses_real_sdk_serialization_with_offline_stub():
     sdk = RawSDK(client)
     for dataset in ("QUOTE", "BAR", "GREEKS", "IV"):
         sdk.history(dataset, "SPY", DAY, EXP, end=time(16, 15))
-    sdk.history("EVENT", "SPY", DAY, EXP, right="put", strike="325", end=time(10, 30))
     sdk.history("OI", "SPY", date(2026, 6, 15), "*")
     calls = client.stub.method_calls
     assert [name for name, _, _ in calls] == [
         "GetOptionHistoryQuote", "GetOptionHistoryOhlc", "GetOptionHistoryGreeksAll",
-        "GetOptionHistoryGreeksImpliedVolatility", "GetOptionHistoryQuote",
+        "GetOptionHistoryGreeksImpliedVolatility",
         "GetOptionHistoryOpenInterest",
     ]
     for _, args, kwargs in calls[:4]:
@@ -42,17 +41,13 @@ def test_history_uses_real_sdk_serialization_with_offline_stub():
         assert kwargs == {"timeout": 300}
     for _, args, _ in calls[2:4]:
         assert (args[0].params.rate_type, args[0].params.version) == ("sofr", "latest")
-    tick = calls[4].args[0].params
-    assert (tick.interval, tick.end_time) == ("tick", "10:29:59.999")
-    assert (tick.contract_spec.right, tick.contract_spec.strike) == ("put", "325")
-    oi = calls[5].args[0].params
+    oi = calls[4].args[0].params
     assert (oi.date, oi.contract_spec.expiration) == ("2026-06-15", "*")
     assert {field.name for field, _ in oi.ListFields()} == {"date", "contract_spec"}
     with pytest.raises(ValueError, match="BAR"):
         sdk.history("BAR", "SPY", DAY, EXP, start=time(9, 31))
     with pytest.raises(ValueError, match="EVENT"):
         sdk.history("EVENT", "SPY", DAY, EXP, end=time(9, 30))
-    assert sdk.requests == 6 and sdk.retries == 0
     sdk.quote_at_time("SPY", DAY, EXP, time(10, 30), right="put", strike="325")
     request = client.stub.GetOptionAtTimeQuote.call_args
     point = request.args[0].params
@@ -62,24 +57,24 @@ def test_history_uses_real_sdk_serialization_with_offline_stub():
     assert (point.contract_spec.expiration, point.contract_spec.right, point.contract_spec.strike) == (
         "2026-06-24", "put", "325"
     )
-    assert request.kwargs == {"timeout": 30}
+    assert request.kwargs == {"timeout": 300}
+    assert sdk.requests == 6 and sdk.retries == 0
+    client.stub.GetOptionHistoryQuote.assert_called_once()
 
 
-@pytest.mark.parametrize("day,utc_hour", [(DAY, 14), (date(2026, 1, 2), 15)])
-def test_event_half_open_windows_across_dst(day, utc_hour):
-    client = Mock()
-    sdk = RawSDK(client)
-    boundary = datetime.combine(day, time(utc_hour, 30), timezone.utc)
-    left = pl.DataFrame({"timestamp": [boundary - timedelta(milliseconds=1)]})
-    right = pl.DataFrame({"timestamp": [boundary, boundary]})
-    client.option_history_quote.side_effect = [left, right, right, left]
-    prior = dict(start=time(10, 15), end=time(10, 30))
-    after = dict(start=time(10, 30), end=time(10, 45))
-    assert sdk.history("EVENT", "SPY", day, EXP, **prior).equals(left)
-    assert sdk.history("EVENT", "SPY", day, EXP, **after).equals(right)
-    for window in (prior, after):
-        with pytest.raises(ValueError, match="超出请求窗口"):
-            sdk.history("EVENT", "SPY", day, EXP, **window)
+def test_event_point_retries_only_the_same_point_and_notifies_on_exhaustion(monkeypatch):
+    monkeypatch.setattr("theta_harvest.raw_sdk.sleep", lambda seconds: None)
+    client, notifier = Mock(), Mock()
+    client.option_at_time_quote.side_effect = TimeoutError("point timeout")
+    sdk = RawSDK(client, notifier)
+    with pytest.raises(RetryExhaustedError, match="option_at_time_quote"):
+        sdk.quote_at_time("SPY", DAY, EXP, time(15, 45), right="both", strike="*")
+    assert (sdk.requests, sdk.retries) == (5, 4)
+    assert client.option_at_time_quote.call_count == 5
+    for call in client.option_at_time_quote.call_args_list:
+        assert call.kwargs["time_of_day"] == time(15, 44, 59, 999000)
+    notifier.notify_error.assert_called_once()
+    client.option_history_quote.assert_not_called()
 
 
 def test_discovery_reuses_dates_but_keeps_quote_and_trade_independent():

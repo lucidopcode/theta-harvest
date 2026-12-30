@@ -14,8 +14,8 @@ import polars as pl
 
 from .notifier import LarkNotifier
 from .pipeline import bounded_parallel_map
-from .raw_frames import EASTERN, EVENT_CUTS, EventAccumulator, normalize, quality_counts
-from .raw_progress import DATASETS, MINUTES, OPEN, PLACEHOLDER, RawSettings, Shard, identity, matches, progress_row
+from .raw_frames import EASTERN, EVENT_CUTS, OPEN, event_snapshot, normalize, quality_counts
+from .raw_progress import DATASETS, MINUTES, PLACEHOLDER, RawSettings, Shard, identity, matches, progress_row
 from .raw_sdk import AccessDenied, HISTORY_METHODS, MODEL_PARAMS, RawSDK, ResponseTooLarge, Session
 from .raw_storage import RawStorage
 from .raw_writer import MAX_ATTEMPTS, BatchWriter, WriteExhausted, retry_write
@@ -181,7 +181,6 @@ class _Day:
         self.worker_requests = 0
         self.metrics: dict[str, Counter] = defaultdict(Counter)
         self.failed_lists: set[str] = set()
-        self.use_event_points = True
         self.series: set[tuple[str, date]] = set()
         self.expected: dict[tuple[str, date, str], set[tuple[float, str]]] = defaultdict(set)
         self.available: set[tuple[str, date, str]] = set()
@@ -228,7 +227,7 @@ class _Day:
             if self._expected(shard) or (listed and shard.right == "both"):
                 return False
         if old["status"] not in CONFIRMED:
-            # Replaying identical ticks cannot supply missing timestamp provenance.
+            # Repeating a point request cannot supply missing timestamp provenance.
             if not (shard.dataset == "EVENT" and old["status"] == "PARTIAL"
                     and old["last_error"] == CLOCK_GAP):
                 return False
@@ -269,7 +268,7 @@ class _Day:
         self.counts[delivery.status] += 1
         self.metrics[shard.dataset].update(delivery.stats)
         self.metrics[shard.dataset]["no_response"] += int(not delivery.count and delivery.status != "FAILED")
-        if "同键异值" in delivery.note or "TIE_UNRESOLVED" in delivery.note:
+        if "同键异值" in delivery.note:
             self.metrics[shard.dataset]["conflicting_shards"] += 1
         if delivery.status not in CONFIRMED:
             affected = DEPENDS_ON[shard.right] if shard.dataset == "ACTIVITY" else (shard.dataset,)
@@ -688,95 +687,36 @@ class _Day:
         self._coverage(ticket, seen)
         return ticket
 
-    def _event_start(
-        self, shard: Shard, expected: set[tuple[float, str]], start: datetime, stop: datetime,
-    ) -> datetime:
-        if not expected or "quote" in self.failed_lists or not self.use_event_points:
-            return start
-        try:
-            points = self.sdk.quote_at_time(
-                shard.symbol, self.day, shard.expiration, stop.time(),
-                right=shard.right, strike=shard.strike,
-            )
-            points = normalize("EVENT", points, ticker=self.ticker, data_date=self.day)
-        except AccessDenied:
-            raise
-        except Exception as exc:
-            # An unavailable optimization must not break the existing history path.
-            self.use_event_points = False
-            LOGGER.warning("%s %s 单点报价不可用，回退逐笔查询 (%s)", self.ticker, shard, type(exc).__name__)
-            return start
-        if (points.height != len(expected)
-                or (points["symbol"] != shard.symbol).any()
-                or (points["expiration"] != shard.expiration).any()
-                or set(points.select("strike", "right").iter_rows()) != expected
-                or points["timestamp"].max() >= stop):
-            return start
-        # Include the entire earliest millisecond, even when several updates share it.
-        return max(start, points["timestamp"].min().astimezone(EASTERN))
-
-    def _event_ticks(self, ticket: Delivery, acc: EventAccumulator, start: datetime, stop: datetime) -> None:
-        shard = ticket.shard
-        step = timedelta(minutes=15)
-        while start < stop:
-            self.writer.wait_for_capacity()
-            end = min(start + step, stop)
-            try:
-                ticks = self.sdk.history("EVENT", shard.symbol, self.day, shard.expiration,
-                                         right=shard.right, strike=shard.strike,
-                                         start=start.time(), end=end.time())
-            except ResponseTooLarge:
-                width = end - start
-                if width <= timedelta(minutes=1):
-                    raise
-                width_ms = width // timedelta(milliseconds=1)
-                step = max(timedelta(minutes=1), timedelta(milliseconds=(width_ms + 1) // 2))
-                continue
-            ticket.stats["source_rows"] += ticks.height
-            ticket.stats["tick_bytes"] += ticks.estimated_size()
-            if ticks.height:
-                acc.feed(ticks)
-            del ticks
-            start = end
-
     def _event(self, shard: Shard) -> Delivery:
         ticket = Delivery(shard)
         source, evidence = self.sdk.QUOTE_CLOCK
-        acc = EventAccumulator(self.ticker, self.day, clock_source=source, clock_evidence=evidence)
-        start = datetime.combine(self.day, OPEN, EASTERN)
         expected = self._expected(shard)
         for cut in EVENT_CUTS:
             if cut > self.session.close:
                 break
-            stop = datetime.combine(self.day, cut, EASTERN)
-            anchor = self._event_start(shard, expected, start, stop)
-            self._event_ticks(ticket, acc, anchor, stop)
-            if anchor > start:
-                # Only real ticks can prove that skipping the prefix is safe.
-                if expected <= acc.contracts_since(anchor):
-                    ticket.stats["short_windows"] += 1
-                else:
-                    ticket.stats["point_fallbacks"] += 1
-                    self._event_ticks(ticket, acc, start, anchor)
-            start = stop
-            frame = acc.cut(stop.astimezone(timezone.utc))
+            self.writer.wait_for_capacity()
+            points = self.sdk.quote_at_time(
+                shard.symbol, self.day, shard.expiration, cut,
+                right=shard.right, strike=shard.strike,
+            )
+            ticket.stats["point_cuts"] += 1
+            ticket.stats["source_rows"] += points.height
+            frame = event_snapshot(
+                points, ticker=self.ticker, data_date=self.day, cut=cut,
+                clock_source=source, clock_evidence=evidence,
+            )
             self._verify_scope(frame, ticket, self.day)
             missing = len(expected - set(frame.select("strike", "right").iter_rows()))
-            lengths = frame["tie_candidates"].list.len()
-            ties = (lengths > 0).sum()
             ticket.stats["missing_at_cut"] += missing
-            ticket.stats["tied_at_cut"] += ties
-            ticket.stats["candidate_rows"] += lengths.sum()
-            if missing or ties:
-                LOGGER.info("%s %s cut=%s NO_PRIOR_QUOTE=%d TIE_UNRESOLVED=%d candidates=%d",
-                            self.ticker, shard, cut, missing, ties, lengths.sum())
+            LOGGER.info("%s %s option_at_time_quote cut=%s rows=%d NO_PRIOR_QUOTE=%d",
+                        self.ticker, shard, cut, frame.height, missing)
             ticket.add(self.writer, frame)
         if not ticket.count and not expected:
             self._coverage(ticket, set())
-        issues = list(acc.issues)
+        issues = []
         if ticket.stats["missing_at_cut"]:
             issues.append(f"NO_PRIOR_QUOTE={ticket.stats['missing_at_cut']}")
-        if ticket.count and acc.clock_source == "UNKNOWN":
+        if ticket.count and source == "UNKNOWN":
             issues.append(CLOCK_GAP)
         if issues:
             if ticket.note:
@@ -803,13 +743,14 @@ class _Day:
         for shard in shards:
             if self._skip(shard):
                 continue
-            # If any child has a checkpoint, resume the same split plan.
+            # Do not inherit split plans from the old tick-based EVENT requests.
             prefix = "session/" if shard.dataset == "EVENT" else ""
             child_keys = ((prefix + "call", prefix + "put") if shard.right == "both"
                           else (shard.key + "/",))
             if shard.strike == "*" and any(
                 r["data_date"] == self.day and r["dataset"] == shard.dataset
                 and r["source_symbol"] == shard.symbol and r["expiration"] == shard.expiration
+                and (shard.dataset != "EVENT" or r["api_method"] == HISTORY_METHODS["EVENT"])
                 and r["shard_key"].startswith(child_keys) for r in self.previous.values()
             ):
                 children = self._split(shard)

@@ -26,7 +26,7 @@ HISTORY_METHODS = {
     "GREEKS": "option_history_greeks_all",
     "IV": "option_history_greeks_implied_volatility",
     "OI": "option_history_open_interest",
-    "EVENT": "option_history_quote",
+    "EVENT": "option_at_time_quote",
 }
 MODEL_PARAMS = {
     "annual_dividend": None,
@@ -146,9 +146,6 @@ class RawSDK:
                 if limited:
                     with self._pause_lock:
                         self._pause_until = max(self._pause_until, monotonic() + _retry_after(exc))
-                # A point query is only a hint. Fall back to tick history on transient errors.
-                if name == "option_at_time_quote" and not limited and not refreshed:
-                    raise
                 if attempt == 5:
                     failure = RetryExhaustedError(f"{name} 重试耗尽 ({context})")
                     if self.notifier is not None:
@@ -246,34 +243,21 @@ class RawSDK:
     ) -> pl.DataFrame:
         as_of = (datetime.combine(day, cut) - timedelta(milliseconds=1)).time()
         return self._call(
-            "option_at_time_quote", symbol=symbol, expiration=expiration,
-            start_date=day, end_date=day, time_of_day=as_of, right=right, strike=strike, timeout=30,
+            HISTORY_METHODS["EVENT"], symbol=symbol, expiration=expiration,
+            start_date=day, end_date=day, time_of_day=as_of, right=right, strike=strike,
         )
 
     def history(
         self, dataset: str, symbol: str, day: date, expiration: date | str, *,
         right: str = "both", strike: str = "*", start: time = time(9, 30), end: time = time(16),
     ) -> pl.DataFrame:
+        if dataset == "EVENT":
+            raise ValueError("EVENT 必须通过 quote_at_time 指定截点")
         params = dict(symbol=symbol, date=day, expiration=expiration, right=right, strike=strike)
         if dataset == "BAR" and start != time(9, 30):
             raise ValueError("BAR 必须从 09:30 开始请求，以保持 VWAP 口径")
         if dataset != "OI":
             params.update(interval="1m", start_time=start, end_time=end)
-        if dataset == "EVENT":
-            if start >= end or start.microsecond % 1000 or end.microsecond % 1000:
-                raise ValueError("EVENT 必须为非空、毫秒对齐的半开区间")
-            inclusive_end = (datetime.combine(day, end) - timedelta(milliseconds=1)).time()
-            params.update(interval="tick", end_time=inclusive_end)
         if dataset in ("GREEKS", "IV"):
             params.update(MODEL_PARAMS)
-        frame = self._call(HISTORY_METHODS[dataset], **params)
-        if dataset == "EVENT" and frame.height:
-            ticks = frame.get_column("timestamp")
-            if not isinstance(ticks.dtype, pl.Datetime) or not ticks.dtype.time_zone or ticks.null_count():
-                raise ValueError("EVENT 缺少带时区的原始时间")
-            if (
-                ticks.min() < datetime.combine(day, start, EASTERN)
-                or ticks.max() >= datetime.combine(day, end, EASTERN)
-            ):
-                raise ValueError(f"EVENT 报价超出请求窗口: {day} [{start}, {end}) ET")
-        return frame
+        return self._call(HISTORY_METHODS[dataset], **params)

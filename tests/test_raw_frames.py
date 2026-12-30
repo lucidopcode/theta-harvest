@@ -1,4 +1,4 @@
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 import math
 from zoneinfo import ZoneInfo
 
@@ -6,7 +6,7 @@ import polars as pl
 from polars.testing import assert_frame_equal
 import pytest
 
-from theta_harvest.raw_frames import EventAccumulator, normalize, quality_counts
+from theta_harvest.raw_frames import event_snapshot, normalize, quality_counts
 from theta_harvest.raw_storage import COLUMNS
 
 
@@ -139,102 +139,57 @@ def test_schema_changes_and_conflicts_fail_without_dropping_data():
         normalize("QUOTE", pl.DataFrame([QUOTE, dict(QUOTE, bid=1.80)]), **OPTIONS)
 
 
-def test_event_cut_is_strict_carries_last_quote_and_keeps_pit():
-    events = EventAccumulator(**OPTIONS)
-    events.feed(pl.DataFrame([dict(QUOTE, timestamp=TICK - timedelta(minutes=30))]))
-    events.feed(pl.DataFrame([
-        dict(QUOTE, timestamp=CUT.astimezone(NY), ask=1.83, available_at=1234),
-        dict(QUOTE, available_at=None),
-        dict(QUOTE, available_at=None),
-    ]))
-    first = events.cut(CUT)
-    assert first.columns == list(COLUMNS["EVENT"])
-    assert first["timestamp"].item() == TICK.astimezone(timezone.utc)
-    assert first["cut_at_utc"].item() == CUT
-    assert first["clock_source"].item() == "UNKNOWN"
-    assert first["availability_type"].item() == "UNKNOWN"
-    assert first["available_at"].item() == 0
-    assert first["ask"].item() == 1.82
-    for hour in (1, 2):
-        later = events.cut(CUT + timedelta(hours=hour))
-        assert later["timestamp"].item() == CUT
-        assert later["ask"].item() == 1.83
-        assert later["available_at"].item() == 1234
-        assert later["availability_type"].item() == "SOURCE"
-    assert not events.issues
+def test_event_point_keeps_reported_timestamp_quote_and_pit():
+    point = dict(QUOTE, available_at=1234)
+    result = event_snapshot(pl.DataFrame([point, point]), **OPTIONS, cut=time(10, 30))
+    assert result.columns == list(COLUMNS["EVENT"])
+    assert result.height == 1
+    row = result.row(0, named=True)
+    assert row["cut_at_utc"] == CUT
+    assert row["timestamp"] == TICK.astimezone(timezone.utc)
+    assert row["clock_source"] == "UNKNOWN"
+    assert "option_at_time_quote" in row["clock_evidence"]
+    assert (row["available_at"], row["availability_type"]) == (1234, "SOURCE")
+    assert row["tie_candidates"] == []
+    for field in ("bid", "bid_size", "bid_exchange", "bid_condition",
+                  "ask", "ask_size", "ask_exchange", "ask_condition"):
+        assert row[field] == QUOTE[field]
+    empty = event_snapshot(pl.DataFrame(), **OPTIONS, cut=time(11, 30))
+    assert empty.is_empty() and empty.schema == result.schema
 
 
-def test_event_tie_does_not_choose_by_return_order_or_hide_other_contracts():
-    events = EventAccumulator(**OPTIONS, clock_source="SIP", clock_evidence="test fixture")
-    events.feed(pl.DataFrame([QUOTE, dict(QUOTE, right="PUT")]))
-    events.feed(pl.DataFrame([dict(QUOTE, bid=1.80)]))
-    first = events.cut(CUT)
-    assert set(first["right"]) == {"CALL", "PUT"}
-    assert first["clock_source"].to_list() == ["SIP", "SIP"]
-    assert first["clock_evidence"].to_list() == ["test fixture", "test fixture"]
-    put = first.filter(pl.col("right") == "PUT").row(0, named=True)
-    call = first.filter(pl.col("right") == "CALL").row(0, named=True)
-    assert put["tie_candidates"] == [] and put["bid"] == QUOTE["bid"]
-    assert call["bid"] is call["ask"] is None
-    assert call["timestamp"] == TICK and call["cut_at_utc"] == CUT
-    assert [q["bid"] for q in call["tie_candidates"]] == [1.80, 1.81]
-    assert quality_counts(first) == {"null_values": 3, "nan_values": 0, "zero_values": 6}
-    assert "TIE_UNRESOLVED" in events.issues[0]
-    events.feed(pl.DataFrame([dict(QUOTE, timestamp=TICK + timedelta(minutes=1))]))
-    later = events.cut(CUT + timedelta(hours=1))
-    assert later.height == 2 and later["tie_candidates"].list.len().sum() == 0
-    assert len(events.issues) == 1
+@pytest.mark.parametrize("change", [{"bid_size": 9}, {"timestamp": TICK - timedelta(minutes=1)}])
+def test_event_rejects_two_distinct_point_results_for_one_contract(change):
+    with pytest.raises(ValueError, match="EVENT 同键异值"):
+        event_snapshot(pl.DataFrame([QUOTE, dict(QUOTE, **change)]), **OPTIONS, cut=time(10, 30))
 
 
-def test_event_keeps_all_distinct_tied_payloads_and_pit_in_stable_order():
-    a = dict(QUOTE, bid_size=486, available_at=42)
-    b = dict(QUOTE, bid_size=474, available_at=None)
-    c = dict(QUOTE, ask_condition=7, available_at=None)
-    snapshots = []
-    for rows in ([a, b, c, a], [c, b, a]):
-        acc = EventAccumulator(**OPTIONS)
-        acc.feed(pl.DataFrame(rows))
-        acc.feed(pl.DataFrame([dict(QUOTE, timestamp=CUT)]))
-        first = acc.cut(CUT)
-        assert first.height == 1
-        item = first.row(0, named=True)
-        assert item["available_at"] == 0 and item["availability_type"] == "UNKNOWN"
-        candidates = item["tie_candidates"]
-        assert len(candidates) == 3
-        assert {r["bid_size"] for r in candidates} == {0, 474, 486}
-        assert all(r["ask_size"] is None for r in candidates)
-        assert {(r["available_at"], r["availability_type"]) for r in candidates} == {
-            (0, "UNKNOWN"), (42, "SOURCE")
-        }
-        snapshots.append(first)
-        assert acc.cut(CUT + timedelta(hours=1))["tie_candidates"].to_list() == [[]]
-    assert_frame_equal(*snapshots)
+@pytest.mark.parametrize("timestamp", [
+    CUT, CUT + timedelta(milliseconds=1), TICK - timedelta(days=1),
+    datetime.combine(DAY, time(9, 29, 59, 999000), NY),
+])
+def test_event_rejects_points_outside_same_session_before_cut(timestamp):
+    with pytest.raises(ValueError, match="超出请求窗口"):
+        event_snapshot(pl.DataFrame([dict(QUOTE, timestamp=timestamp)]), **OPTIONS, cut=time(10, 30))
 
 
-def test_event_no_prior_quote_day_boundary_and_clock_evidence(caplog):
-    events = EventAccumulator(**OPTIONS)
-    events.feed(pl.DataFrame([dict(QUOTE, timestamp=CUT)]))
-    with caplog.at_level("INFO"):
-        assert events.cut(CUT).is_empty()
-    assert "NO_PRIOR_QUOTE" in caplog.text
-    with pytest.raises(ValueError, match="美东交易日"):
-        events.feed(pl.DataFrame([dict(QUOTE, timestamp=TICK - timedelta(days=1))]))
+@pytest.mark.parametrize("day,utc_hour", [(DAY, 14), (date(2026, 1, 15), 15)])
+def test_event_preserves_open_and_last_millisecond_across_dst(day, utc_hour):
+    cut = datetime.combine(day, time(utc_hour, 30), timezone.utc)
+    opening = datetime.combine(day, time(9, 30), NY)
+    latest = (cut - timedelta(milliseconds=1)).astimezone(NY)
+    frame = pl.DataFrame([dict(QUOTE, timestamp=opening), dict(QUOTE, timestamp=latest, right="PUT")])
+    result = event_snapshot(frame, ticker="NVDA", data_date=day, cut=time(10, 30),
+                            clock_source="SIP", clock_evidence="test fixture")
+    assert result["timestamp"].to_list() == [opening, latest]
+    assert result["cut_at_utc"].to_list() == [cut, cut]
+    assert result["clock_source"].to_list() == ["SIP", "SIP"]
+    assert result["clock_evidence"].to_list() == ["test fixture", "test fixture"]
+    assert result["tie_candidates"].to_list() == [[], []]
+
+
+def test_event_clock_evidence_required():
     with pytest.raises(ValueError, match="clock_evidence"):
-        EventAccumulator(**OPTIONS, clock_source="PARTICIPANT")
+        event_snapshot(pl.DataFrame([QUOTE]), **OPTIONS, cut=time(10, 30), clock_source="PARTICIPANT")
     with pytest.raises(ValueError, match="clock_source"):
-        EventAccumulator(**OPTIONS, clock_source="EXCHANGE", clock_evidence="test")
-
-
-def test_event_winter_clock_keeps_only_distinct_latest_candidates():
-    winter = datetime(2026, 1, 15, 10, 29, tzinfo=NY)
-    events = EventAccumulator("NVDA", winter.date())
-    ticks = pl.DataFrame([
-        dict(QUOTE, timestamp=winter + timedelta(milliseconds=n), strike=price)
-        for n in range(100) for price in (195.0, 200.0)
-    ])
-    events.feed(ticks.reverse())
-    assert events._latest.height == 2
-    cut = datetime(2026, 1, 15, 15, 30, tzinfo=timezone.utc)
-    result = events.cut(cut)
-    assert result.height == 2
-    assert result["timestamp"].unique().item() == cut - timedelta(minutes=1, milliseconds=-99)
+        event_snapshot(pl.DataFrame([QUOTE]), **OPTIONS, cut=time(10, 30), clock_source="EXCHANGE")

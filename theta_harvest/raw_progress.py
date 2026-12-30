@@ -8,13 +8,12 @@ from hashlib import sha256
 from importlib.metadata import version
 import json
 
-from .raw_frames import EVENT_CUTS
+from .raw_frames import EVENT_CUTS, OPEN
 from .raw_sdk import HISTORY_METHODS, MODEL_PARAMS, RawSDK
 from .raw_storage import COLUMNS
 
 SDK_VERSION = version("thetadata")
 PLACEHOLDER = date(1970, 1, 1)
-OPEN = time(9, 30)
 MINUTES = ("QUOTE", "BAR", "GREEKS", "IV")
 DATASETS = ("ACTIVITY", *MINUTES, "OI", "EVENT")
 # Bump the relevant version for a semantic change that doesn't change field names.
@@ -95,7 +94,7 @@ def progress_row(ticker: str, day: date, shard: Shard, options: RawSettings, *,
     if kind in ("GREEKS", "IV", "ALL"):
         rules.append(MODEL_PARAMS)
     if kind in ("EVENT", "ALL"):
-        rules.extend(("tick", EVENT_CUTS, *RawSDK.QUOTE_CLOCK))
+        rules.extend(("point-cut-minus-1ms", EVENT_CUTS, *RawSDK.QUOTE_CLOCK))
     if kind in ("OI", "ALL"):
         # The next trading day's root may differ from the position-day root.
         rules.extend((OI_RULE, options.symbol(ticker, day),

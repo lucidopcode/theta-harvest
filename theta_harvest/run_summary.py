@@ -19,7 +19,6 @@ _EXPLANATIONS = {
     "NO_PRIOR_QUOTE": "截点前缺少报价",
     "MISSING_QUOTE_CONTRACTS": "缺少报价合约",
     "MISSING_TRADE_CONTRACTS": "缺少成交合约",
-    "TIE_UNRESOLVED": "同一时间戳的报价冲突",
 }
 
 

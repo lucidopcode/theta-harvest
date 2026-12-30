@@ -82,7 +82,6 @@ class MemoryStore:
 
 def client():
     api = Mock()
-    api.option_at_time_quote.return_value = pl.DataFrame()
     api.calendar_on_date.side_effect = lambda date: pl.DataFrame([dict(
         type="weekend" if date.weekday() > 4 else "open", open="09:30", close="16:00"
     )])
@@ -94,9 +93,8 @@ def client():
     at = dict(**contract, timestamp=tick)
     quote = pl.DataFrame([{**at, **{f"{side}{attr}": 1 for side in ("bid", "ask")
                                      for attr in ("", "_exchange", "_condition", "_size")}}])
-    api.option_history_quote.side_effect = lambda interval, start_time, end_time, **kw: (
-        quote if interval == "1m" or start_time <= tick.time() <= end_time else pl.DataFrame()
-    )
+    api.option_history_quote.return_value = quote
+    api.option_at_time_quote.return_value = quote
     api.option_history_ohlc.return_value = pl.DataFrame([
         dict(**at, open=1, high=1, low=1, close=1, volume=1, count=1, vwap=1)
     ])
@@ -150,9 +148,11 @@ def test_unknown_clock_preserves_events_and_only_rechecks_when_evidence_changes(
     api = client()
     assert run(store, api, RawSettings()) == 1
     api.option_history_quote.assert_not_called()
+    api.option_at_time_quote.assert_not_called()
     monkeypatch.setattr(RawSDK, "QUOTE_CLOCK", SYNTHETIC_CLOCK)
     assert run(store, api) == 0
-    assert all(c.kwargs["interval"] == "tick" for c in api.option_history_quote.call_args_list)
+    assert api.option_at_time_quote.call_count == 8
+    api.option_history_quote.assert_not_called()
     api.option_history_ohlc.assert_not_called()
     api.option_history_open_interest.assert_not_called()
 
@@ -173,6 +173,7 @@ def test_failed_write_is_retried_in_memory_then_only_failed_leaf_refetched(monke
     again.option_history_greeks_implied_volatility.assert_called_once()
     again.option_list_contracts.assert_not_called()
     again.option_history_quote.assert_not_called()
+    again.option_at_time_quote.assert_not_called()
     again.option_history_open_interest.assert_not_called()
     again.option_history_ohlc.assert_not_called()
 
@@ -208,12 +209,12 @@ def test_split_on_size_limit_reuses_successful_direction(known_clock):
     assert api.option_history_ohlc.call_args.kwargs["right"] == "put"
 
 
-def test_empty_quote_with_known_activity_is_not_success():
+def test_empty_quote_with_known_activity_does_not_reopen_event(known_clock):
     store, api = MemoryStore(), client()
-    api.option_history_quote.side_effect = None
     api.option_history_quote.return_value = pl.DataFrame()
     assert run(store, api) == 1
-    assert store.state("QUOTE")["status"] == store.state("EVENT")["status"] == "PARTIAL"
+    assert store.state("QUOTE")["status"] == "PARTIAL"
+    assert store.state("EVENT")["status"] == "COMPLETE"
 
 
 def test_cli_uses_existing_tables_only_and_rejects_force(monkeypatch, tmp_path, known_clock, lark_messages):
@@ -419,111 +420,138 @@ def test_progress_retry_does_not_reinsert_or_refetch_data(monkeypatch, known_clo
     api.option_history_greeks_implied_volatility.assert_called_once()
 
 
-def test_point_hints_shorten_tick_windows_but_never_select_a_tie():
+def test_event_uses_one_point_per_cut_and_saves_only_its_quote():
     store, api = MemoryStore(), client()
-    quote = api.option_history_quote.side_effect(interval="1m", start_time=None, end_time=None)
-    windows = []
+    quote = api.option_at_time_quote.return_value
 
     def point(time_of_day, **kw):
         at = datetime.combine(DAY, time_of_day, EASTERN)
-        windows.append(at)
-        return quote.with_columns(pl.lit(at).alias("timestamp"))
-
-    def ticks(start_time, end_time, **kw):
-        assert start_time == end_time == windows[-1].time()
-        row = quote.with_columns(pl.lit(windows[-1]).alias("timestamp"))
-        return pl.concat([row, row.with_columns(pl.lit(2, dtype=pl.Int64).alias("bid_size"))])
+        return quote.with_columns(pl.lit(at).alias("timestamp"), pl.lit(486).alias("bid_size"))
 
     api.option_at_time_quote.side_effect = point
-    api.option_history_quote.side_effect = ticks
     assert selected(store, api, "EVENT") == 1
-    assert len(windows) == api.option_history_quote.call_count == 8
-    saved = pl.concat(store.batches["EVENT"])
-    assert saved.height == 8 and saved["tie_candidates"].list.len().to_list() == [2] * 8
-    assert saved["bid_size"].null_count() == 8
-    assert (saved["timestamp"] < saved["cut_at_utc"]).all()
-    row = store.state("EVENT")
-    assert row["status"] == "PARTIAL" and "TIE_UNRESOLVED" in row["last_error"]
-    assert "CLOCK_UNKNOWN" in row["last_error"] and "NO_PRIOR_QUOTE" not in row["last_error"]
-
-
-def test_oversized_point_window_halves_actual_width_at_millisecond_precision(known_clock):
-    store, api = MemoryStore(), client()
-    quote = api.option_history_quote.side_effect(interval="1m", start_time=None, end_time=None)
-    at = datetime.combine(DAY, time(10, 26, 59, 999000), EASTERN)
-    row = quote.with_columns(pl.lit(at).alias("timestamp"))
-    api.option_at_time_quote.return_value = row
-    windows = []
-
-    def ticks(start_time, end_time, **kw):
-        windows.append((start_time, end_time))
-        if len(windows) == 1:
-            raise ResponseTooLarge()
-        return row if start_time <= at.time() <= end_time else pl.DataFrame()
-
-    api.option_history_quote.side_effect = ticks
-    assert selected(store, api, "EVENT") == 0
-    assert windows[:3] == [
-        (at.time(), time(10, 29, 59, 999000)),
-        (at.time(), time(10, 28, 29, 999000)),
-        (time(10, 28, 30), time(10, 29, 59, 999000)),
+    api.option_history_quote.assert_not_called()
+    calls = api.option_at_time_quote.call_args_list
+    assert [c.kwargs["time_of_day"] for c in calls] == [
+        *(time(hour, 29, 59, 999000) for hour in range(10, 16)),
+        time(15, 44, 59, 999000), time(15, 59, 59, 999000),
     ]
+    saved = pl.concat(store.batches["EVENT"])
+    assert saved["bid_size"].to_list() == [486] * 8
+    assert saved["tie_candidates"].list.len().to_list() == [0] * 8
+    assert (saved["cut_at_utc"] - saved["timestamp"]).dt.total_milliseconds().to_list() == [1] * 8
+    row = store.state("EVENT")
+    assert row["api_method"] == "option_at_time_quote"
+    assert row["status"] == "PARTIAL" and row["last_error"] == "CLOCK_UNKNOWN"
 
 
-@pytest.mark.parametrize("invalid", ["missing_ticks", "timeout", "incomplete", "boundary"])
-def test_point_failure_or_inconsistent_hint_recovers_from_ticks(invalid, known_clock):
+def test_event_only_requests_applicable_cuts_on_early_close(known_clock):
     store, api = MemoryStore(), client()
-    quote = api.option_history_quote.side_effect(interval="1m", start_time=None, end_time=None)
-    if invalid == "timeout":
-        api.option_at_time_quote.side_effect = TimeoutError("point timed out")
-    else:
-        hint = time(10, 30) if invalid == "boundary" else time(10, 29)
-        points = quote.with_columns(pl.lit(datetime.combine(DAY, hint, EASTERN)).alias("timestamp"))
-        if invalid == "incomplete":
-            points = points.with_columns(pl.lit(12.5).alias("strike"))
-        api.option_at_time_quote.return_value = points
-
+    api.calendar_on_date.side_effect = None
+    api.calendar_on_date.return_value = pl.DataFrame([dict(type="early_close", open="09:30", close="13:00")])
     assert selected(store, api, "EVENT") == 0
-    assert store.state("EVENT")["row_count"] == 8
-    result = pl.concat(store.batches["EVENT"])
-    assert result["timestamp"].unique().to_list() == [datetime.combine(DAY, time(9, 31), EASTERN)]
-    first = api.option_history_quote.call_args_list[0].kwargs
-    assert first["start_time"] == (time(10, 29) if invalid == "missing_ticks" else time(9, 30))
-    if invalid == "timeout":
-        api.option_at_time_quote.assert_called_once()
+    assert store.state("EVENT")["row_count"] == api.option_at_time_quote.call_count == 3
+    assert api.option_at_time_quote.call_args.kwargs["time_of_day"] == time(12, 29, 59, 999000)
+    api.option_history_quote.assert_not_called()
 
 
-def test_missing_first_cut_cannot_be_hidden_by_later_quotes(known_clock):
+def test_event_oversized_points_split_by_right_without_tick_history(known_clock):
     store, api = MemoryStore(), client()
-    quote = api.option_history_quote.side_effect(interval="1m", start_time=None, end_time=None)
-    late = datetime.combine(DAY, time(11, 2), EASTERN)
-    row = quote.with_columns(pl.lit(late).alias("timestamp"))
-    api.option_history_quote.side_effect = lambda start_time, end_time, **kw: (
-        row if start_time <= late.time() <= end_time else pl.DataFrame()
+
+    def point(right, **kw):
+        if right == "both":
+            raise ResponseTooLarge()
+        return api.option_at_time_quote.return_value if right == "call" else pl.DataFrame()
+
+    api.option_at_time_quote.side_effect = point
+    assert selected(store, api, "EVENT") == 0
+    assert store.state("EVENT", "session/call")["row_count"] == 8
+    assert store.state("EVENT", "session/put")["status"] == "NO_DATA"
+    assert api.option_at_time_quote.call_count == 17
+    api.option_history_quote.assert_not_called()
+
+
+def test_event_does_not_reuse_legacy_tick_split_plan(known_clock):
+    store, api = MemoryStore(), client()
+    assert selected(store, api, "EVENT") == 0
+    old = store.state("EVENT")
+    del store.rows[identity(old)]
+    old.update(api_method="option_history_quote", shard_key="session/call", request_signature="old")
+    store.save_progress(old)
+    store.state("EVENT", "DAY")["request_signature"] = "old"
+    again = client()
+    assert selected(store, again, "EVENT") == 0
+    assert [c.kwargs["right"] for c in again.option_at_time_quote.call_args_list] == ["both"] * 8
+    assert store.state("EVENT", "session/both")["api_method"] == "option_at_time_quote"
+    again.option_history_quote.assert_not_called()
+
+
+@pytest.mark.parametrize("timestamp", [
+    datetime.combine(DAY, time(10, 30), EASTERN),
+    datetime.combine(DAY, time(10, 31), EASTERN),
+    datetime.combine(REPORT, time(9, 31), EASTERN),
+    datetime.combine(date(2020, 1, 2), time(15, 59), EASTERN),
+    datetime.combine(DAY, time(9, 29), EASTERN),
+])
+def test_event_rejects_point_outside_session_or_at_or_after_cut(timestamp, known_clock):
+    store, api = MemoryStore(), client()
+    api.option_at_time_quote.return_value = api.option_at_time_quote.return_value.with_columns(
+        pl.lit(timestamp).alias("timestamp")
     )
     assert selected(store, api, "EVENT") == 1
-    assert store.state("EVENT")["row_count"] == 7
-    assert store.state("EVENT")["last_error"] == "NO_PRIOR_QUOTE=1"
+    assert store.state("EVENT")["status"] == "FAILED"
+    assert "EVENT" not in store.batches
+    api.option_history_quote.assert_not_called()
 
 
-def test_interrupted_event_restarts_from_open_and_preserves_earlier_datasets(known_clock):
+def test_missing_point_contract_does_not_use_previous_or_later_cut(known_clock):
     store, api = MemoryStore(), client()
-    quote = api.option_history_quote.side_effect
+    activity = api.option_list_contracts.return_value
+    api.option_list_contracts.return_value = pl.concat([activity, activity.with_columns(pl.lit(20.0).alias("strike"))])
+    quote = api.option_at_time_quote.return_value
+    both = pl.concat([quote, quote.with_columns(pl.lit(20.0).alias("strike"))])
+    api.option_at_time_quote.side_effect = [both, quote, pl.DataFrame()] + [both] * 5
+    assert selected(store, api, "EVENT") == 1
+    assert api.option_at_time_quote.call_count == 8
+    assert store.state("EVENT")["row_count"] == 13
+    assert store.state("EVENT")["last_error"] == "NO_PRIOR_QUOTE=3"
+    saved = pl.concat(store.batches["EVENT"])
+    local_cut = pl.col("cut_at_utc").dt.convert_time_zone(EASTERN.key).dt.time()
+    assert saved.filter(local_cut == time(11, 30))["strike"].to_list() == [10.0]
+    assert saved.filter(local_cut == time(12, 30)).is_empty()
+    api.option_history_quote.assert_not_called()
 
-    def interrupted(**kwargs):
-        if kwargs["interval"] == "tick" and kwargs["start_time"] == time(11):
-            raise ValueError("interrupted")
-        return quote(**kwargs)
 
-    api.option_history_quote.side_effect = interrupted
+def test_event_retries_only_the_failed_point(monkeypatch, known_clock):
+    monkeypatch.setattr("theta_harvest.raw_sdk.sleep", lambda seconds: None)
+    store, api = MemoryStore(), client()
+    quote = api.option_at_time_quote.return_value
+    api.option_at_time_quote.side_effect = [quote, TimeoutError("point timed out")] + [quote] * 7
+    assert selected(store, api, "EVENT") == 0
+    calls = api.option_at_time_quote.call_args_list
+    assert len(calls) == 9 and calls[1] == calls[2]
+    assert store.state("EVENT")["retry_count"] == 1
+    assert store.state("EVENT")["row_count"] == 8
+    api.option_history_quote.assert_not_called()
+
+
+def test_interrupted_event_restarts_at_first_point_and_preserves_earlier_datasets(monkeypatch, known_clock):
+    monkeypatch.setattr("theta_harvest.raw_sdk.sleep", lambda seconds: None)
+    store, api = MemoryStore(), client()
+    api.option_at_time_quote.side_effect = [api.option_at_time_quote.return_value] + [
+        TimeoutError("point timed out") for _ in range(5)
+    ]
     assert run(store, api) == 1
     assert store.state("EVENT")["status"] == "FAILED"
-    assert store.batches["EVENT"][0].height == 1
+    assert store.state("EVENT")["retry_count"] == 4
+    assert api.option_at_time_quote.call_count == 6
+    assert {c.kwargs["interval"] for c in api.option_history_quote.call_args_list} == {"1m"}
     recovered = client()
     assert run(store, recovered) == 0
-    first = recovered.option_history_quote.call_args_list[0].kwargs
-    assert (first["interval"], first["start_time"]) == ("tick", time(9, 30))
+    calls = recovered.option_at_time_quote.call_args_list
+    assert len(calls) == 8 and calls[0].kwargs["time_of_day"] == time(10, 29, 59, 999000)
     assert store.state("EVENT")["row_count"] == 8
+    recovered.option_history_quote.assert_not_called()
     recovered.option_history_ohlc.assert_not_called()
 
 
@@ -578,7 +606,7 @@ def test_incomplete_morning_report_keeps_wildcard_discovery_open(report_morning)
     api.option_history_open_interest.side_effect = lambda expiration, **kw: (
         report if expiration == "*" else pl.DataFrame()
     )
-    for method in (api.option_history_quote, api.option_history_greeks_all,
+    for method in (api.option_history_quote, api.option_at_time_quote, api.option_history_greeks_all,
                    api.option_history_greeks_implied_volatility, api.option_history_ohlc):
         original = method.side_effect or (lambda frame=method.return_value, **kw: frame)
         method.side_effect = lambda expiration, source=original, **kw: (
@@ -656,9 +684,8 @@ def test_oi_partial_rerun_uses_other_activity_side(report_morning, dataset, miss
     api.option_history_ohlc.side_effect = lambda expiration, **kw: (
         api.option_history_ohlc.return_value if expiration == EXP else pl.DataFrame()
     )
-    quote = api.option_history_quote.side_effect
     api.option_history_quote.side_effect = lambda expiration, **kw: (
-        quote(**kw) if expiration == EXP else pl.DataFrame()
+        api.option_history_quote.return_value if expiration == EXP else pl.DataFrame()
     )
     assert selected(store, api, dataset, "OI") == 1
     assert oi_leaves(store)[extra]["status"] == "PENDING_OI"
@@ -739,16 +766,10 @@ def test_expired_on_position_day_does_not_fabricate_oi_or_wait_forever(known_clo
     store, api = MemoryStore(), client()
     api.option_list_expirations.return_value = pl.DataFrame({"expiration": [DAY]})
     api.option_history_open_interest.return_value = pl.DataFrame()
-    for method in (api.option_list_contracts, api.option_history_greeks_all,
+    for method in (api.option_list_contracts, api.option_history_quote, api.option_at_time_quote,
+                   api.option_history_greeks_all,
                    api.option_history_greeks_implied_volatility, api.option_history_ohlc):
         method.return_value = method.return_value.with_columns(pl.lit(str(DAY)).alias("expiration"))
-    original = api.option_history_quote.side_effect
-
-    def quote(**kwargs):
-        frame = original(**kwargs)
-        return frame.with_columns(pl.lit(str(DAY)).alias("expiration")) if frame.height else frame
-
-    api.option_history_quote.side_effect = quote
     assert run(store, api) == 0
     assert "OI" not in store.batches
     assert store.state("OI")["status"] == "NO_DATA"
@@ -773,10 +794,11 @@ def test_single_dataset_only_writes_its_own_table_and_progress(dataset, known_cl
     assert marker["data_date"] == DAY and marker["status"] == "COMPLETE"
     assert marker["row_count"] == sum(part.height for part in store.batches[dataset])
     history = {name for name, _, _ in api.method_calls if name.startswith("option_history_")}
-    assert history == (set() if dataset == "ACTIVITY" else {HISTORY_METHODS[dataset]})
-    if dataset in ("QUOTE", "EVENT"):
+    assert history == (set() if dataset in ("ACTIVITY", "EVENT") else {HISTORY_METHODS[dataset]})
+    assert api.option_at_time_quote.call_count == (8 if dataset == "EVENT" else 0)
+    if dataset == "QUOTE":
         intervals = {call.kwargs["interval"] for call in api.option_history_quote.call_args_list}
-        assert intervals == ({"tick"} if dataset == "EVENT" else {"1m"})
+        assert intervals == {"1m"}
     if dataset == "OI":
         api.option_list_contracts.assert_not_called()
         assert store.state("OI")["data_date"] == REPORT
@@ -809,7 +831,8 @@ def test_expanding_and_reordering_selection_reuses_independent_days(known_clock)
     rest = client()
     assert run(store, rest) == 0
     rest.option_history_greeks_implied_volatility.assert_not_called()
-    assert all(c.kwargs["interval"] == "tick" for c in rest.option_history_quote.call_args_list)
+    rest.option_history_quote.assert_not_called()
+    assert rest.option_at_time_quote.call_count == 8
     assert set(store.batches) == set(TABLES)
     assert store.state("ALL")["row_count"] == sum(store.state(k, "DAY")["row_count"] for k in TABLES)
 
@@ -915,7 +938,7 @@ def test_event_clock_change_invalidates_stale_full_day_without_reopening_minutes
     assert store.state("ALL")["status"] == "PARTIAL"
     again = client()
     assert run(store, again) == 0
-    assert again.option_history_quote.call_count > 0
-    assert {c.kwargs["interval"] for c in again.option_history_quote.call_args_list} == {"tick"}
+    again.option_history_quote.assert_not_called()
+    assert again.option_at_time_quote.call_count == 8
     again.option_history_ohlc.assert_not_called()
     again.option_history_open_interest.assert_not_called()
