@@ -14,7 +14,7 @@ from theta_harvest import cli, raw_storage
 from theta_harvest.raw_frames import EASTERN
 from theta_harvest.raw_pipeline import RawHarvester
 from theta_harvest.raw_progress import RawSettings, identity
-from theta_harvest.raw_sdk import HISTORY_METHODS, RawSDK, ResponseTooLarge
+from theta_harvest.raw_sdk import AccessDenied, HISTORY_METHODS, RawSDK, ResponseTooLarge
 from theta_harvest.raw_storage import TABLES
 from theta_harvest.raw_writer import BatchWriter
 
@@ -142,17 +142,46 @@ def test_complete_day_skips_authentication_and_all_api_calls(tmp_path, monkeypat
     assert list(store.rows.values()) == old and not list(tmp_path.iterdir())
 
 
-def test_minute_datasets_overlap_within_one_request_limit(caplog):
+def test_activity_lists_share_the_limit_and_count_worker_retries_once(monkeypatch):
     store, api = MemoryStore(), client()
     sdk = RawSDK(api)
-    datasets = frozenset(("QUOTE", "BAR", "GREEKS", "IV"))
+    together = Barrier(2, timeout=3)
+    calls = defaultdict(int)
+    monkeypatch.setattr("theta_harvest.raw_sdk.sleep", lambda _: None)
+
+    def contracts(request_type, **kwargs):
+        calls[request_type] += 1
+        if calls[request_type] == 1:
+            together.wait()
+            if request_type == "trade":
+                raise TimeoutError()
+        return api.option_list_contracts.return_value
+
+    api.option_list_contracts.side_effect = contracts
+    harvest = RawHarvester(store, lambda: sdk, datasets=frozenset({"ACTIVITY"}), workers=2)
+    assert harvest.run(("XYZ",), DAY, DAY) == 0
+    assert sdk.timings()["option_list_contracts"]["peak"] == 2
+    assert calls == {"quote": 1, "trade": 2}
+    assert store.state("ACTIVITY", "trade")["retry_count"] == 1
+    assert store.state("ACTIVITY", "DAY")["retry_count"] == 1
+
+
+@pytest.mark.parametrize("datasets", [
+    frozenset(("QUOTE", "BAR", "GREEKS", "IV")),
+    frozenset(("QUOTE", "EVENT")),
+])
+def test_history_datasets_overlap_within_one_request_limit(caplog, known_clock, datasets):
+    store, api = MemoryStore(), client()
+    sdk = RawSDK(api)
     together = Barrier(2, timeout=3)
 
     def respond(frame, **kwargs):
+        if "time_of_day" in kwargs and kwargs["time_of_day"] != time(10, 29, 59, 999000):
+            return frame
         try:
             together.wait()
         except BrokenBarrierError as exc:
-            raise ValueError("minute requests ran serially") from exc
+            raise ValueError("history requests ran serially") from exc
         return frame
 
     for dataset in datasets:
@@ -171,7 +200,44 @@ def test_minute_datasets_overlap_within_one_request_limit(caplog):
     assert "capacity_wait_ms=" in caplog.text
     assert harvest.run(("XYZ",), DAY, DAY) == 0
     for dataset in datasets:
-        getattr(api, HISTORY_METHODS[dataset]).assert_called_once()
+        assert getattr(api, HISTORY_METHODS[dataset]).call_count == (8 if dataset == "EVENT" else 1)
+
+
+def test_next_request_can_start_during_transforms_without_exceeding_limit(monkeypatch):
+    from theta_harvest import raw_pipeline
+
+    store, api = MemoryStore(), client()
+    sdk = RawSDK(api)
+    datasets = frozenset(("QUOTE", "BAR", "IV"))
+    normalize = raw_pipeline.normalize
+    transforming = Barrier(3, timeout=3)
+
+    def transform(dataset, *args, **kwargs):
+        if dataset in datasets:
+            transforming.wait()
+        return normalize(dataset, *args, **kwargs)
+
+    monkeypatch.setattr(raw_pipeline, "normalize", transform)
+    harvest = RawHarvester(store, lambda: sdk, datasets=datasets, workers=2)
+    assert harvest.run(("XYZ",), DAY, DAY) == 0
+    assert sdk.timings()["total"]["peak"] <= 2
+    assert set(store.batches) == datasets
+
+
+@pytest.mark.parametrize("workers", [1, 2])
+def test_event_access_denied_preserves_confirmed_minute_shards(workers, known_clock):
+    store, api = MemoryStore(), client()
+    api.option_at_time_quote.side_effect = PermissionError("subscription")
+    datasets = frozenset({"QUOTE", "EVENT"})
+    harvest = RawHarvester(store, lambda: RawSDK(api), datasets=datasets, workers=workers)
+    with pytest.raises(AccessDenied):
+        harvest.run(("XYZ",), DAY, DAY)
+    assert store.state("QUOTE")["status"] == "COMPLETE"
+    assert store.state("EVENT", "DAY")["status"] == "RUNNING"
+    recovered = client()
+    assert selected(store, recovered, "QUOTE", "EVENT") == 0
+    recovered.option_history_quote.assert_not_called()
+    assert recovered.option_at_time_quote.call_count == 8
 
 
 def test_request_metrics_reset_for_next_day_on_the_same_client(caplog):
@@ -182,7 +248,8 @@ def test_request_metrics_reset_for_next_day_on_the_same_client(caplog):
     assert harvest.run(("XYZ",), DAY, saturday) == 0
     summaries = [m for m in caplog.messages if "peak_buffer_bytes=" in m]
     assert len(summaries) == 2
-    assert "requests=5 " in summaries[0]
+    sdk.client.option_list_dates.assert_not_called()
+    assert "requests=4 " in summaries[0]
     assert "requests=1 " in summaries[1] and "peak_buffer_bytes=0 " in summaries[1]
     assert set(sdk.timings()) == {"total", "calendar_on_date"}
 
@@ -372,12 +439,19 @@ def test_report_day_symbol_change_queries_both_roots(known_clock):
 
 def test_incomplete_discovery_cannot_commit_day_even_if_all_known_shards_succeeded(known_clock):
     store, api = MemoryStore(), client()
+    other = EXP + timedelta(days=7)
+    api.option_list_expirations.return_value = pl.DataFrame({"expiration": [EXP, other]})
     api.option_list_dates.side_effect = ValueError("unavailable")
     assert run(store, api) == 1
+    assert {(c.kwargs["expiration"], c.kwargs["request_type"])
+            for c in api.option_list_dates.call_args_list} == {(other, "quote"), (other, "trade")}
     assert store.state("ALL")["status"] == "PARTIAL"
     assert set(store.batches) == set(TABLES)
     recovered = client()
+    recovered.option_list_expirations.return_value = api.option_list_expirations.return_value
+    recovered.option_list_dates.return_value = pl.DataFrame()
     assert run(store, recovered) == 0
+    assert recovered.option_list_dates.call_count == 2
     recovered.option_history_quote.assert_not_called()
 
 
@@ -392,6 +466,9 @@ def test_previously_empty_trade_list_reopens_when_activity_becomes_available(mon
     )
     api.option_history_ohlc.return_value = pl.DataFrame()
     assert run(store, api, RawSettings()) == 1
+    api.option_list_dates.assert_called_once_with(
+        symbol="XYZ", expiration=EXP, request_type="trade", strike="*", right="both"
+    )
     assert store.state("ACTIVITY", "trade")["status"] == store.state("BAR")["status"] == "NO_DATA"
     monkeypatch.setattr(RawSDK, "QUOTE_CLOCK", SYNTHETIC_CLOCK)
     recovered = client()
@@ -490,6 +567,35 @@ def test_event_uses_one_point_per_cut_and_saves_only_its_quote():
     row = store.state("EVENT")
     assert row["api_method"] == "option_at_time_quote"
     assert row["status"] == "PARTIAL" and row["last_error"] == "CLOCK_UNKNOWN"
+
+
+def test_event_expirations_overlap_but_each_requests_its_cuts_in_order(known_clock):
+    store, api = MemoryStore(), client()
+    sdk = RawSDK(api)
+    expirations = [EXP, EXP + timedelta(days=7)]
+    api.option_list_expirations.return_value = pl.DataFrame({"expiration": expirations})
+    api.option_list_contracts.return_value = pl.concat([
+        api.option_list_contracts.return_value.with_columns(expiration=pl.lit(str(exp)))
+        for exp in expirations
+    ])
+    together = Barrier(2, timeout=3)
+
+    def point(expiration, **kw):
+        together.wait()
+        return api.option_at_time_quote.return_value.with_columns(expiration=pl.lit(str(expiration)))
+
+    api.option_at_time_quote.side_effect = point
+    harvest = RawHarvester(store, lambda: sdk, datasets=frozenset({"EVENT"}), workers=2)
+    assert harvest.run(("XYZ",), DAY, DAY) == 0
+    assert sdk.timings()["option_at_time_quote"]["peak"] == sdk.timings()["total"]["peak"] == 2
+    api.option_list_dates.assert_not_called()
+    assert store.state("EVENT", "DAY")["row_count"] == 16
+    for exp in expirations:
+        assert [c.kwargs["time_of_day"] for c in api.option_at_time_quote.call_args_list
+                if c.kwargs["expiration"] == exp] == [
+            *(time(hour, 29, 59, 999000) for hour in range(10, 16)),
+            time(15, 44, 59, 999000), time(15, 59, 59, 999000),
+        ]
 
 
 def test_event_only_requests_applicable_cuts_on_early_close(known_clock):
@@ -901,17 +1007,33 @@ def test_unconfirmed_oi_or_event_does_not_reopen_quote():
 
 def test_dataset_discovery_failure_does_not_block_other_side():
     store, api = MemoryStore(), client()
+    other = EXP + timedelta(days=7)
+    api.option_list_expirations.return_value = pl.DataFrame({"expiration": [EXP, other]})
 
-    def dates(request_type, **kw):
+    def dates(request_type, expiration, **kw):
+        assert expiration == other
         if request_type == "trade":
             raise ValueError("trade list not ready")
-        return pl.DataFrame({"date": [DAY]})
+        return pl.DataFrame()
 
     api.option_list_dates.side_effect = dates
     assert selected(store, api, "QUOTE", "BAR") == 1
     assert store.state("QUOTE", "DAY")["status"] == "COMPLETE"
     assert store.state("BAR", "DAY")["status"] == "PARTIAL"
     assert set(store.batches) == {"QUOTE", "BAR"}
+    recovered = client()
+    recovered.option_list_expirations.return_value = api.option_list_expirations.return_value
+    recovered.option_history_ohlc.return_value = api.option_history_ohlc.return_value.with_columns(
+        expiration=pl.lit(str(other))
+    )
+    assert selected(store, recovered, "QUOTE", "BAR") == 0
+    recovered.option_list_dates.assert_called_once_with(
+        symbol="XYZ", expiration=other, request_type="trade", strike="*", right="both"
+    )
+    recovered.option_history_quote.assert_not_called()
+    recovered.option_history_ohlc.assert_called_once()
+    assert recovered.option_history_ohlc.call_args.kwargs["expiration"] == other
+    assert store.state("BAR", "DAY")["row_count"] == 2
 
 
 def test_cli_accepts_mixed_case_repeated_names_and_infers_clickhouse(monkeypatch, tmp_path, lark_messages):

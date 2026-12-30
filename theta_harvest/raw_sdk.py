@@ -6,7 +6,7 @@ from datetime import date, datetime, time, timedelta
 from email.utils import parsedate_to_datetime
 import logging
 import math
-from threading import Lock, local
+from threading import BoundedSemaphore, Lock, local
 from time import monotonic, sleep
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -102,8 +102,13 @@ class RawSDK:
         self._strikes: dict[tuple[str, date], list[float]] = {}
         self._pause_lock = Lock()
         self._pause_until = 0.0
+        self._slots = BoundedSemaphore(8)
         self._timing_lock = Lock()
         self.reset_timings()
+
+    def set_request_limit(self, limit: int) -> None:
+        """Configure once before dispatch, including coordinator and retry calls."""
+        self._slots = BoundedSemaphore(limit)
 
     def reset_timings(self) -> None:
         with self._timing_lock:
@@ -147,13 +152,16 @@ class RawSDK:
         method = getattr(self.client, name)
         refreshed = False
         for attempt in range(1, 6):
-            with self._pause_lock:
-                delay = self._pause_until - monotonic()
-            if delay > 0:
-                sleep(math.ceil(delay))
-            self._counts.requests = self.requests + 1
-            self._counts.retries = self.retries + int(attempt > 1)
+            self._slots.acquire()
             try:
+                while True:
+                    with self._pause_lock:
+                        delay = self._pause_until - monotonic()
+                    if delay <= 0:
+                        break
+                    sleep(math.ceil(delay))
+                self._counts.requests = self.requests + 1
+                self._counts.retries = self.retries + int(attempt > 1)
                 response = self._timed_request(name, method, params)
             except NoDataFoundError:
                 return pl.DataFrame()
@@ -193,11 +201,14 @@ class RawSDK:
                         failure._lark_notified = True
                     raise failure from exc
                 LOGGER.warning("%s 失败 %d/5 (%s) %s", name, attempt, context, type(exc).__name__)
-                if not limited:
-                    sleep(2 ** (attempt - 1))
             else:
-                return _to_polars(response)
-        raise AssertionError("unreachable")
+                break
+            finally:
+                # Publish a rate-limit pause before handing the slot to a waiting task.
+                self._slots.release()
+            if not limited:
+                sleep(2 ** (attempt - 1))
+        return _to_polars(response)
 
     def _equity_close(self, day: date) -> time | None:
         if day in self._calendar:

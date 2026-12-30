@@ -95,7 +95,9 @@ CSV 和 ClickHouse 宽表模式通过 `option_list_expirations()` 获取全部�
 
 `max_concurrent_requests` 控制同一个已认证 ThetaClient session 内的最大并发请求数。VALUE、STANDARD、PRO 期权订阅的官方上限分别为 2、4、8；配置缺失时默认为 1，以保持旧配置的串行行为。
 
-七表直写模式按标的和交易日推进。QUOTE、BAR、GREEKS、IV 按到期日交错排队，共享 `max_concurrent_requests` 个工作线程。只选部分数据集时，空闲线程可处理其他待采分片。EVENT 仍在分钟任务结束后按到期日逐截点串行读取。并发调整不改变请求签名，已有有效进度可继续使用。
+七表直写模式按标的和交易日推进。报价和成交合约清单可以同时获取。继续查询到期日全集，只对当日清单未覆盖的标的、到期日和请求类型查询可用日期。
+
+QUOTE、BAR、GREEKS、IV 和 EVENT 共用一个线程池，优先处理合约较多的到期日。不同到期日的 EVENT 可并发，同一分片的截点仍按时间顺序请求。并发大于 1 时多用一个工作线程，让数据转换与下一次请求重叠。SDK 调用统一受 `max_concurrent_requests` 限制，包含拆分补查和重试。配置为 1 时串行执行。已有进度和请求签名继续有效。
 
 每个采集日的日志记录并发上限 `max_workers`、实际 SDK 调用峰值 `api_peak`、平均并发 `api_avg`（累计调用时间除以当日采集耗时）、写缓冲等待 `capacity_wait_ms` 和进度写入 `progress_write_ms`。各数据集还记录主接口调用次数、峰值与累计耗时 `api_calls/api_peak/api_ms`、数据转换及质量统计 `transform_ms`、写入批次和耗时 `write_batches/write_ms`。API 耗时按尝试累计，退避等待另计。写入耗时包含重试及退避。并发时各项耗时有重叠，总耗时看 `ms`。
 

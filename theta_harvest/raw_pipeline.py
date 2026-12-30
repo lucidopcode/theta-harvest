@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Generator, Iterable, Iterator
 from concurrent.futures import Future
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
@@ -75,6 +75,8 @@ class RawHarvester:
     ) -> None:
         if not datasets or not datasets <= ALL_DATASETS:
             raise ValueError(f"无效的数据集 {datasets}")
+        if not 1 <= workers <= 8:
+            raise ValueError("max_concurrent_requests 必须是 1 到 8 之间的整数")
         self.datasets = datasets
         self.storage = storage
         self.factory = sdk_factory
@@ -156,6 +158,7 @@ class RawHarvester:
                 self._context(ticker, day, sorted(pending), "初始化采集")
                 if sdk is None:
                     sdk = self.factory()
+                    sdk.set_request_limit(self.workers)
                 collector = _Day(self, sdk, ticker, day, frozenset(pending))
                 if not collector.collect(pending):
                     result = 1
@@ -418,6 +421,7 @@ class _Day:
 
     def _discover(self) -> None:
         empty = []
+        missing = []
         kinds = [kind for kind, dependents in DEPENDS_ON.items() if self.datasets & dependents]
         for kind in kinds:
             shard = Shard("ACTIVITY", self.symbol, right=kind)
@@ -432,14 +436,29 @@ class _Day:
             if old and old["status"] == "NO_DATA":
                 empty.append(Delivery(shard))
                 continue
-            ticket = Delivery(shard)
+            missing.append(Delivery(shard))
+
+        def contracts(ticket: Delivery) -> tuple[pl.DataFrame | Exception, int]:
             retries = self.sdk.retries
             try:
-                data = self.sdk.contracts(self.symbol, self.day, kind)
+                data = self.sdk.contracts(self.symbol, self.day, ticket.shard.right)
+            except Exception as exc:
+                return exc, self.sdk.retries - retries
+            return data, self.sdk.retries - retries
+
+        for ticket, (data, retries) in bounded_parallel_map(missing, contracts, max_workers=self.workers):
+            shard = ticket.shard
+            if self.workers > 1:
+                self.retries += retries
+            if isinstance(data, Exception):
+                self._failed(shard, data, retries)
+                continue
+            kind = shard.right
+            ticket.retries = retries
+            try:
                 with _transform_time(ticket.stats):
                     frame = normalize("ACTIVITY", data, ticker=self.ticker, data_date=self.day,
                                       request_type=kind)
-                ticket.retries = self.sdk.retries - retries
                 ticket.stats["source_rows"] = frame.height
                 if not frame.height:
                     empty.append(ticket)
@@ -449,25 +468,21 @@ class _Day:
                     ticket.add(self.writer, frame)
                     self.pending.append(ticket)
             except Exception as exc:
-                self._failed(shard, exc, self.sdk.retries - retries)
+                self._failed(shard, exc, retries)
         self._settle(flush=True)
 
         if not empty and self.datasets <= {"ACTIVITY", "OI"}:
             return
 
-        def check(pair: tuple[str, date]) -> tuple[list[str], dict[str, Exception], int]:
-            symbol, expiration = pair
+        def check(key: tuple[str, date, str]) -> tuple[bool, Exception | None, int]:
             retries = self.sdk.retries
-            found, errors = [], {}
-            for kind in kinds:
-                try:
-                    if self.day in self.sdk.available_dates(symbol, expiration, kind):
-                        found.append(kind)
-                except AccessDenied:
-                    raise
-                except Exception as exc:
-                    errors[kind] = exc
-            return found, errors, self.sdk.retries - retries
+            try:
+                found = self.day in self.sdk.available_dates(*key)
+            except AccessDenied:
+                raise
+            except Exception as exc:
+                return False, exc, self.sdk.retries - retries
+            return found, None, self.sdk.retries - retries
 
         symbols = {self.symbol} | {s for s, _ in self.series}
         candidates = self.series.copy()
@@ -479,17 +494,23 @@ class _Day:
             except Exception as exc:
                 self.failed_lists.update(kinds)
                 self._gap(self._note(exc, f"{symbol} option_list_expirations"), self.datasets - {"OI"}, failed=True)
-        for pair, (found, errors, retries) in bounded_parallel_map(
-            sorted(candidates), check, max_workers=self.workers
+        # A nonempty activity list already establishes this exact side's presence.
+        # Probe every other candidate, including expiries missing from both lists.
+        unknown = (
+            (*pair, kind) for pair in sorted(candidates) for kind in kinds
+            if not self.expected.get((*pair, kind))
+        )
+        for (symbol, expiration, kind), (found, error, retries) in bounded_parallel_map(
+            unknown, check, max_workers=self.workers
         ):
             if self.workers > 1:
                 self.retries += retries
-            for kind, error in errors.items():
+            if error is not None:
                 self.failed_lists.add(kind)
-                self._gap(self._note(error, f"{pair[0]}/{pair[1]}/{kind} option_list_dates"), DEPENDS_ON[kind], failed=True)
+                self._gap(self._note(error, f"{symbol}/{expiration}/{kind} option_list_dates"), DEPENDS_ON[kind], failed=True)
             if found:
-                self.series.add(pair)
-                self.available.update((*pair, kind) for kind in found)
+                self.series.add((symbol, expiration))
+                self.available.add((symbol, expiration, kind))
         for ticket in empty:
             shard = ticket.shard
             if shard.right in self.failed_lists or not candidates or self.day >= datetime.now(EASTERN).date():
@@ -777,7 +798,7 @@ class _Day:
         strikes.update(k for k, _ in self._expected(shard))
         return [replace(shard, strike=str(k)) for k in sorted(strikes)]
 
-    def _leaves(self, shards: Iterable[Shard]) -> Iterable[Shard]:
+    def _leaves(self, shards: Iterable[Shard]) -> Generator[Shard, None, None]:
         for shard in shards:
             if self._skip(shard):
                 continue
@@ -806,31 +827,43 @@ class _Day:
                 result = exc.with_traceback(None)
             return result, self.sdk.retries - retries
 
-        # Interleave minute jobs by expiry in one bounded pool. EVENT retains its own serial phase.
-        for group, workers in ((MINUTES, self.workers), (("EVENT",), 1)):
-            selected = [kind for kind in group if kind in self.datasets]
-            if not selected:
-                continue
-            self._context(",".join(selected), "历史行情")
-            batch = [Shard(kind, *pair) for pair in sorted(self.series) for kind in selected]
-            while batch:
-                split = []
-                jobs = self._leaves(batch)
-                for shard, (result, retries) in bounded_parallel_map(
-                    jobs, work, max_workers=workers
-                ):
-                    if workers > 1:
-                        self.retries += retries
-                    if isinstance(result, ResponseTooLarge):
-                        children = self._split(shard)
-                        if children:
-                            split.extend(children)
-                            continue
-                    if isinstance(result, Exception):
-                        self._failed(shard, result, retries)
-                    else:
-                        result.retries = retries
-                        self.pending.append(result)
-                    self._settle(flush=shard.dataset == "EVENT")
-                self._settle(flush=True)
-                batch = split
+        selected = [kind for kind in (*MINUTES, "EVENT") if kind in self.datasets]
+        if not selected:
+            return
+        self._context(",".join(selected), "历史行情")
+        # Start large expiries early. Keep each EVENT shard's cuts in time order.
+        pairs = sorted(self.series, key=lambda p: (
+            -max(len(self.expected.get((*p, kind), ())) for kind in ("quote", "trade")), p
+        ))
+        batch = [Shard(kind, *pair) for pair in pairs for kind in selected]
+        # One extra task can transform a response while the next request starts.
+        workers = self.workers + int(self.workers > 1)
+        while batch:
+            split = []
+            jobs = self._leaves(batch)
+            denied = None
+            for shard, (result, retries) in bounded_parallel_map(jobs, work, max_workers=workers):
+                if workers > 1:
+                    self.retries += retries
+                if isinstance(result, AccessDenied):
+                    # Stop dispatch, but record successful siblings already in flight.
+                    jobs.close()
+                    denied = denied or (shard, result)
+                    continue
+                if isinstance(result, ResponseTooLarge):
+                    if denied:
+                        continue
+                    children = self._split(shard)
+                    if children:
+                        split.extend(children)
+                        continue
+                if isinstance(result, Exception):
+                    self._failed(shard, result, retries)
+                else:
+                    result.retries = retries
+                    self.pending.append(result)
+                self._settle()
+            self._settle(flush=True)
+            if denied:
+                self._failed(*denied)
+            batch = split

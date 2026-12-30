@@ -211,16 +211,46 @@ def test_timings_measure_overlapping_methods_across_threads():
     assert (sdk.requests, sdk.retries) == (0, 0)
 
 
-@pytest.mark.parametrize("hint,expected", [("0", 60), ("91", 91)])
-def test_throttling_respects_server_delay_and_minimum(monkeypatch, hint, expected):
+def test_retry_backoff_releases_the_only_slot_for_discovery(monkeypatch):
+    api = Mock()
+    api.option_history_quote.side_effect = [TimeoutError(), pl.DataFrame()]
+    api.option_list_strikes.return_value = pl.DataFrame({"strike": [100.0]})
+    sdk = RawSDK(api)
+    sdk.set_request_limit(1)
+    with ThreadPoolExecutor(1) as pool:
+        def backoff(seconds):
+            assert seconds == 1
+            assert pool.submit(sdk.strikes, "NVDA", EXP).result(timeout=3) == [100.0]
+
+        monkeypatch.setattr("theta_harvest.raw_sdk.sleep", backoff)
+        assert sdk.history("QUOTE", "NVDA", DAY, EXP).is_empty()
+    assert sdk.timings()["total"]["peak"] == 1
+    assert sdk.timings()["total"]["calls"] == 3
+    assert (sdk.requests, sdk.retries) == (2, 1)
+
+
+@pytest.mark.parametrize("hint,extension,expected", [
+    ("0", 0, [60]), ("91", 0, [91]), ("0", 10, [60, 10]),
+])
+def test_throttling_respects_server_delay_and_extensions(monkeypatch, hint, extension, expected):
     delays = []
-    monkeypatch.setattr("theta_harvest.raw_sdk.sleep", delays.append)
+
+    def advance(seconds):
+        delays.append(seconds)
+        assert len(delays) <= len(expected)
+        if len(delays) == 1:
+            # A second in-flight call can receive a later Retry-After during this wait.
+            sdk._pause_until += extension
+
+    monkeypatch.setattr("theta_harvest.raw_sdk.monotonic", lambda: sum(delays))
+    monkeypatch.setattr("theta_harvest.raw_sdk.sleep", advance)
     client = Mock()
     client.option_history_quote.side_effect = [
         RPCError(grpc.StatusCode.RESOURCE_EXHAUSTED, retry_after=hint), pl.DataFrame()
     ]
-    assert RawSDK(client).history("QUOTE", "NVDA", DAY, EXP).is_empty()
-    assert delays == [expected]
+    sdk = RawSDK(client)
+    assert sdk.history("QUOTE", "NVDA", DAY, EXP).is_empty()
+    assert delays == expected
 
 
 def test_auth_errors_and_oversized_response_never_become_empty_results(monkeypatch):
