@@ -53,6 +53,16 @@ def test_history_uses_real_sdk_serialization_with_offline_stub():
     with pytest.raises(ValueError, match="EVENT"):
         sdk.history("EVENT", "SPY", DAY, EXP, end=time(9, 30))
     assert sdk.requests == 6 and sdk.retries == 0
+    sdk.quote_at_time("SPY", DAY, EXP, time(10, 30), right="put", strike="325")
+    request = client.stub.GetOptionAtTimeQuote.call_args
+    point = request.args[0].params
+    assert (point.start_date, point.end_date, point.time_of_day) == (
+        "2026-06-12", "2026-06-12", "10:29:59.999"
+    )
+    assert (point.contract_spec.expiration, point.contract_spec.right, point.contract_spec.strike) == (
+        "2026-06-24", "put", "325"
+    )
+    assert request.kwargs == {"timeout": 30}
 
 
 @pytest.mark.parametrize("day,utc_hour", [(DAY, 14), (date(2026, 1, 2), 15)])

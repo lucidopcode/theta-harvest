@@ -146,6 +146,9 @@ class RawSDK:
                 if limited:
                     with self._pause_lock:
                         self._pause_until = max(self._pause_until, monotonic() + _retry_after(exc))
+                # A point query is only a hint. Fall back to tick history on transient errors.
+                if name == "option_at_time_quote" and not limited and not refreshed:
+                    raise
                 if attempt == 5:
                     failure = RetryExhaustedError(f"{name} 重试耗尽 ({context})")
                     if self.notifier is not None:
@@ -237,6 +240,15 @@ class RawSDK:
                 raise ValueError(f"无效行权价: {symbol} {expiration}")
             self._strikes[key] = sorted(values)
         return self._strikes[key].copy()
+
+    def quote_at_time(
+        self, symbol: str, day: date, expiration: date, cut: time, *, right: str, strike: str,
+    ) -> pl.DataFrame:
+        as_of = (datetime.combine(day, cut) - timedelta(milliseconds=1)).time()
+        return self._call(
+            "option_at_time_quote", symbol=symbol, expiration=expiration,
+            start_date=day, end_date=day, time_of_day=as_of, right=right, strike=strike, timeout=30,
+        )
 
     def history(
         self, dataset: str, symbol: str, day: date, expiration: date | str, *,

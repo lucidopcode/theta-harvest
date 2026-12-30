@@ -181,6 +181,7 @@ class _Day:
         self.worker_requests = 0
         self.metrics: dict[str, Counter] = defaultdict(Counter)
         self.failed_lists: set[str] = set()
+        self.use_event_points = True
         self.series: set[tuple[str, date]] = set()
         self.expected: dict[tuple[str, date, str], set[tuple[float, str]]] = defaultdict(set)
         self.available: set[tuple[str, date, str]] = set()
@@ -510,19 +511,39 @@ class _Day:
 
         return request(expiration, "both")
 
+    def _oi_coverage(self) -> bool:
+        # A wildcard response cannot establish its own completeness on publication day.
+        confirmed = not self.failed_lists
+        for kind, dependents in DEPENDS_ON.items():
+            discovered = self.datasets & dependents
+            if discovered:
+                if any(self.gaps.get(dataset) for dataset in discovered):
+                    confirmed = False
+                continue
+            # Partial reruns may have discovered only quotes or only trades.
+            old = self._old(Shard("ACTIVITY", self.symbol, right=kind))
+            if not old or old["status"] not in CONFIRMED:
+                confirmed = False
+            elif old["status"] == "COMPLETE":
+                frame = self.storage.contracts(self.ticker, self.day, "ACTIVITY", kind)
+                if frame.height == old["row_count"]:
+                    self._remember(frame, kind)
+                else:
+                    confirmed = False
+        return confirmed and bool(self.series)
+
     def _open_interest(self) -> None:
         report = self.session.report_date
         today = datetime.now(EASTERN).date()
-        known = set()
-        has_report = False
+        coverage = self._oi_coverage()
+        roots = {self.symbol, self.options.symbol(self.ticker, report)}
         for row in self.previous.values():
             if row["dataset"] != "OI" or row["data_date"] != report:
                 continue
             shard = Shard("OI", row["source_symbol"], row["expiration"])
-            if matches(row, self._row(shard)):
-                known.add((shard.symbol, shard.expiration))
-                has_report |= row["status"] == "COMPLETE"
-        self.series.update(known)
+            # Older rules still supply candidates, never proof of completion.
+            if shard.symbol in roots or matches(row, self._row(shard)):
+                self.series.add((shard.symbol, shard.expiration))
         if report > today:
             if not self.series:
                 self._gap("PENDING_OI", ("OI",))
@@ -530,40 +551,25 @@ class _Day:
                 self._commit(Delivery(Shard("OI", *pair), status="PENDING_OI", note="PENDING_OI"))
             return
 
-        # Register every discovered expiry before committing any OI leaf. Only a
-        # nonempty wildcard report can produce COMPLETE, never a fallback alone.
-        received = {}
-        if has_report:
-            self._remember(self.storage.contracts(self.ticker, report, "OI"), "OI")
-        else:
-            try:
-                roots = {self.symbol, self.options.symbol(self.ticker, report)}
-                frames = [self._oi_report(root) for root in sorted(roots)]
-                report_data = pl.concat(frames).unique()
-                self._remember(report_data, "OI")
-                received = report_data.partition_by(["symbol", "expiration"], as_dict=True)
-                has_report = bool(received)
-            except AccessDenied:
-                raise
-            except Exception as exc:
-                note = self._note(exc, f"报告日 {report} option_history_open_interest")
-                self._gap(note, ("OI",), failed=True)
-                for pair in sorted(self.series):
-                    self._commit(Delivery(Shard("OI", *pair), status="FAILED", note=note))
-                return
+        # A pending day may gain entirely new series, even after some leaves succeeded.
+        try:
+            frames = [self._oi_report(root) for root in sorted(roots)]
+            report_data = pl.concat(frames).unique()
+            self._remember(report_data, "OI")
+            received = report_data.partition_by(["symbol", "expiration"], as_dict=True)
+        except AccessDenied:
+            raise
+        except Exception as exc:
+            note = self._note(exc, f"报告日 {report} option_history_open_interest")
+            self._gap(note, ("OI",), failed=True)
             for pair in sorted(self.series):
                 shard = Shard("OI", *pair)
-                if pair not in received and (self._old(shard) or {}).get("status") == "NO_DATA":
-                    continue
-                row = self._row(shard)
-                retry_write(lambda: self.storage.save_progress({**row, "status": "RUNNING"}), "OI 发现")
+                if not self._skip(shard):
+                    self._commit(Delivery(shard, status="FAILED", note=note))
+            return
 
-        # A partial morning report must not freeze discovery of later OI-only expiries.
-        incomplete_report = report == today and not has_report
-        if report == today and received and self.series.difference(received):
-            incomplete_report = True
         if not self.series:
-            if incomplete_report or self.datasets == {"OI"}:
+            if report == today or self.datasets == {"OI"}:
                 self._gap("PENDING_OI", ("OI",))
                 return
             lists_confirmed = all(
@@ -572,6 +578,20 @@ class _Day:
             )
             if not lists_confirmed or self.failed_lists:
                 self._gap("EMPTY_UNIVERSE_UNCONFIRMED", ("OI",))
+            return
+
+        has_report = bool(received)
+        if report == today and has_report and not coverage:
+            self._gap(f"PENDING_OI 报告日 {report} 缺少独立的持仓日合约清单", ("OI",))
+        # Register the full discovery set before marking any individual leaf complete.
+        for pair in sorted(self.series):
+            shard = Shard("OI", *pair)
+            if pair not in received and (self._old(shard) or {}).get("status") in CONFIRMED:
+                continue
+            row = self._row(shard)
+            retry_write(lambda: self.storage.save_progress({**row, "status": "RUNNING"}), "OI 发现")
+
+        waiting = False
         for pair in sorted(self.series):
             shard = Shard("OI", *pair)
             if pair not in received and self._skip(shard):
@@ -590,16 +610,19 @@ class _Day:
                         raise ValueError("OI 跨请求同键异值")
                     self._remember(frame, "OI")
                     ticket.add(self.writer, frame)
-                if not frame.height and shard.expiration < report < today:
+                elif shard.expiration < report and (has_report or report < today):
                     ticket.status, ticket.note = "NO_DATA", "NO_MESSAGE_AFTER_EXPIRY"
-                elif incomplete_report or not has_report or (not frame.height and report == today):
+                elif not has_report or report == today:
                     ticket.status, ticket.note = "PENDING_OI", "PENDING_OI"
-                elif not frame.height:
+                    waiting = True
+                else:
                     ticket.status, ticket.note = "NO_DATA", "NO_OI_MESSAGE"
                 self.pending.append(ticket)
             except Exception as exc:
                 self._failed(shard, exc, self.sdk.retries - retries)
             self._settle()
+        if not has_report and not waiting and (report == today or any(e >= report for _, e in self.series)):
+            self._gap(f"PENDING_OI 报告日 {report} 通配报告为空", ("OI",))
 
     def _verify_scope(self, frame: pl.DataFrame, ticket: Delivery, day: date) -> None:
         if frame.is_empty():
@@ -665,51 +688,100 @@ class _Day:
         self._coverage(ticket, seen)
         return ticket
 
+    def _event_start(
+        self, shard: Shard, expected: set[tuple[float, str]], start: datetime, stop: datetime,
+    ) -> datetime:
+        if not expected or "quote" in self.failed_lists or not self.use_event_points:
+            return start
+        try:
+            points = self.sdk.quote_at_time(
+                shard.symbol, self.day, shard.expiration, stop.time(),
+                right=shard.right, strike=shard.strike,
+            )
+            points = normalize("EVENT", points, ticker=self.ticker, data_date=self.day)
+        except AccessDenied:
+            raise
+        except Exception as exc:
+            # An unavailable optimization must not break the existing history path.
+            self.use_event_points = False
+            LOGGER.warning("%s %s 单点报价不可用，回退逐笔查询 (%s)", self.ticker, shard, type(exc).__name__)
+            return start
+        if (points.height != len(expected)
+                or (points["symbol"] != shard.symbol).any()
+                or (points["expiration"] != shard.expiration).any()
+                or set(points.select("strike", "right").iter_rows()) != expected
+                or points["timestamp"].max() >= stop):
+            return start
+        # Include the entire earliest millisecond, even when several updates share it.
+        return max(start, points["timestamp"].min().astimezone(EASTERN))
+
+    def _event_ticks(self, ticket: Delivery, acc: EventAccumulator, start: datetime, stop: datetime) -> None:
+        shard = ticket.shard
+        step = timedelta(minutes=15)
+        while start < stop:
+            self.writer.wait_for_capacity()
+            end = min(start + step, stop)
+            try:
+                ticks = self.sdk.history("EVENT", shard.symbol, self.day, shard.expiration,
+                                         right=shard.right, strike=shard.strike,
+                                         start=start.time(), end=end.time())
+            except ResponseTooLarge:
+                width = end - start
+                if width <= timedelta(minutes=1):
+                    raise
+                width_ms = width // timedelta(milliseconds=1)
+                step = max(timedelta(minutes=1), timedelta(milliseconds=(width_ms + 1) // 2))
+                continue
+            ticket.stats["source_rows"] += ticks.height
+            ticket.stats["tick_bytes"] += ticks.estimated_size()
+            if ticks.height:
+                acc.feed(ticks)
+            del ticks
+            start = end
+
     def _event(self, shard: Shard) -> Delivery:
         ticket = Delivery(shard)
         source, evidence = self.sdk.QUOTE_CLOCK
         acc = EventAccumulator(self.ticker, self.day, clock_source=source, clock_evidence=evidence)
         start = datetime.combine(self.day, OPEN, EASTERN)
-        step = timedelta(minutes=15)
-        seen = set()
         expected = self._expected(shard)
         for cut in EVENT_CUTS:
             if cut > self.session.close:
                 break
             stop = datetime.combine(self.day, cut, EASTERN)
-            while start < stop:
-                self.writer.wait_for_capacity()
-                end = min(start + step, stop)
-                try:
-                    ticks = self.sdk.history("EVENT", shard.symbol, self.day, shard.expiration,
-                                             right=shard.right, strike=shard.strike,
-                                             start=start.time(), end=end.time())
-                except ResponseTooLarge:
-                    if step <= timedelta(minutes=1):
-                        raise
-                    step = max(timedelta(minutes=1), step // 2)
-                    continue
-                ticket.stats["source_rows"] += ticks.height
-                ticket.stats["tick_bytes"] += ticks.estimated_size()
-                if ticks.height:
-                    acc.feed(ticks)
-                del ticks
-                start = end
+            anchor = self._event_start(shard, expected, start, stop)
+            self._event_ticks(ticket, acc, anchor, stop)
+            if anchor > start:
+                # Only real ticks can prove that skipping the prefix is safe.
+                if expected <= acc.contracts_since(anchor):
+                    ticket.stats["short_windows"] += 1
+                else:
+                    ticket.stats["point_fallbacks"] += 1
+                    self._event_ticks(ticket, acc, start, anchor)
+            start = stop
             frame = acc.cut(stop.astimezone(timezone.utc))
             self._verify_scope(frame, ticket, self.day)
-            at_cut = set(frame.select("strike", "right").iter_rows())
-            missing = len(expected - at_cut)
-            if missing:
-                ticket.stats["missing_at_cut"] += missing
-                LOGGER.info("%s %s cut=%s missing=%d %s", self.ticker, shard, cut, missing,
-                            "TIE_UNRESOLVED" if acc.issues else "NO_PRIOR_QUOTE")
-            seen.update(at_cut)
+            missing = len(expected - set(frame.select("strike", "right").iter_rows()))
+            lengths = frame["tie_candidates"].list.len()
+            ties = (lengths > 0).sum()
+            ticket.stats["missing_at_cut"] += missing
+            ticket.stats["tied_at_cut"] += ties
+            ticket.stats["candidate_rows"] += lengths.sum()
+            if missing or ties:
+                LOGGER.info("%s %s cut=%s NO_PRIOR_QUOTE=%d TIE_UNRESOLVED=%d candidates=%d",
+                            self.ticker, shard, cut, missing, ties, lengths.sum())
             ticket.add(self.writer, frame)
-        self._coverage(ticket, seen)
-        if acc.issues:
-            ticket.status, ticket.note = "PARTIAL", "; ".join(acc.issues)[:900]
-        elif ticket.count and ticket.status == "COMPLETE" and acc.clock_source == "UNKNOWN":
-            ticket.status, ticket.note = "PARTIAL", CLOCK_GAP
+        if not ticket.count and not expected:
+            self._coverage(ticket, set())
+        issues = list(acc.issues)
+        if ticket.stats["missing_at_cut"]:
+            issues.append(f"NO_PRIOR_QUOTE={ticket.stats['missing_at_cut']}")
+        if ticket.count and acc.clock_source == "UNKNOWN":
+            issues.append(CLOCK_GAP)
+        if issues:
+            if ticket.note:
+                issues.insert(0, ticket.note)
+            ticket.status, ticket.note = "PARTIAL", "; ".join(issues)[:900]
         return ticket
 
     def _split(self, shard: Shard) -> list[Shard]:

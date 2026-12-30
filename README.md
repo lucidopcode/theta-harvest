@@ -83,10 +83,12 @@ CSV 和 ClickHouse 宽表模式通过 `option_list_expirations()` 获取全部�
 沿用 `config.toml` 的 `symbols`、`api_key`、并发、超时和 Lark 配置。`[clickhouse]` 只需提供 `host`、`port`、`user`、`password`。只校验所选业务表和 `td_option_sync_progress`，不建表、不改表。采集分钟数据和 EVENT 时会按需查询交易日历、合约清单、到期日和可用日期。未选 `activity` 时，发现合约所用的清单仅保留在内存中。请确保同一标的和日期只有一个采集进程在写入。
 
 - 分别采集报价及成交合约清单、分钟盘口、分钟成交、全量 Greeks、独立 IV、OI 和截点前的最后报价。按美东交易日请求，时间戳统一存为 UTC 毫秒。原接口未提供 PIT 时间时写 `0 / UNKNOWN`。每次实际插入均由 ClickHouse 生成新的 `updated_at`。
-- OI 按下一交易日的报告查询，可能超出命令的结束日。报告未发布时保留 `PENDING_OI`，稍后用相同日期重跑。仅在标的曾换代码时需要额外指定 `[[dataset.symbol_history]]`，其中 `ticker` 为任务标的，`symbol` 为历史代码，`start` 和 `end` 为有效期的起止日期。
-- EVENT 只使用严格早于截点的同日 tick。[ThetaData 报价说明](https://thetadata.net/docs/operations_python/option_history_quote.html)未明确时间戳来自 SIP 还是市场参与者。程序自动记录来源及依据，配置文件无需填写。来源未知时保留报价，EVENT 标记为 `PARTIAL`，其他数据集可独立完成。
+- OI 按下一交易日的报告查询，可能超出命令的结束日。有效分片独立完成。报告日前到期的系列在通配报告有数据且定向补查仍为空时记为 `NO_DATA`。报告未到、报告日当天缺少独立清单或仍缺未到期系列时，整日保留 `PENDING_OI`，用原持仓日重跑会继续查询迟到报告。仅在标的曾换代码时需要额外指定 `[[dataset.symbol_history]]`，其中 `ticker` 为任务标的，`symbol` 为历史代码，`start` 和 `end` 为有效期的起止日期。
+- 已建表的环境在首次运行新版 `--dataset event` 或 `--dataset all` 前，手动执行本地 `docs/us-options-collection/clickhouse_raw_add_event_candidates.sql`。新版 EVENT 字段和 OI 判定规则会更新这两项及 ALL 的进度签名，其他五项的有效完成标记仍可复用。
+- EVENT 在截点前 1 毫秒按到期日查询单点报价，用最早的最后报价时间缩小 tick 窗口。仅当窗口内实际 tick 覆盖预期合约时才跳过前段，否则补查。单点不完整或超时时回退到原范围。每个截点只使用严格早于截点的同日 tick。
+- 同一合约最后一毫秒有不同盘口时，全部候选及各自 PIT 写入 `tie_candidates`，主盘口列为空，仍记 `PARTIAL / TIE_UNRESOLVED`。数组下标不代表行情顺序。只取确定报价时使用 `FINAL` 和 `empty(tie_candidates)`。[ThetaData 报价说明](https://thetadata.net/docs/operations_python/option_history_quote.html)未明确时间戳来自 SIP 还是市场参与者。程序自动记录来源及依据，配置文件无需填写。来源未知时保留报价，EVENT 标记为 `PARTIAL`，其他数据集可独立完成。
 - 不落盘暂存。写入缓冲总额为 1,024 MiB，包括排队、写入、核验和重试中的批次。SDK 响应、转换、驱动和 EVENT 候选另占内存。每批最多 250,000 行或 128 MiB，最长组批 5 秒。批次按业务键回读 `FINAL` 核对后再提交进度。写入最多尝试 5 次，进程内复用原批次。
-- 全部完成返回 `0`。有未决缺口或采集失败返回 `1`，可查看进度表的 `status` 和 `last_error` 后重跑。不支持 `--force`。每个数据集用自己的 `DAY` 记录判断完成状态。所选各项均已完成且签名匹配时，跳过认证和所有 ThetaData 请求。先采 `quote` 再采 `quote iv`，只补 IV 和必要的发现信息。七项全选时另维护 `ALL / DAY` 汇总。未完成的日期会重新核对发现信息，跳过已确认分片。若 EVENT 仅缺时钟依据且签名未变，则复用已核验的报价，整日仍为 `PARTIAL`。
+- 全部完成返回 `0`。有未决缺口或采集失败返回 `1`，可查看进度表的 `status` 和 `last_error` 后重跑。不支持 `--force`。每个数据集用自己的 `DAY` 记录判断完成状态。所选各项均已完成且签名匹配时，跳过认证和所有 ThetaData 请求。先采 `quote` 再采 `quote iv`，只补 IV 和必要的发现信息。七项全选时另维护 `ALL / DAY` 汇总。未完成的日期会重新核对发现信息。待补 OI 日会重新获取通配报告并重写其中返回的系列，以保留迟到消息。其他数据集跳过已确认分片。EVENT 仅缺时钟依据且签名未变时复用已核验的报价，整日仍为 `PARTIAL`。含未决冲突的分片会重新计算。
 
 ### ThetaData 并发
 

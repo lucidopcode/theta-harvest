@@ -8,7 +8,7 @@ from zoneinfo import ZoneInfo
 
 import polars as pl
 
-from .raw_storage import COLUMNS, KEYS
+from .raw_storage import COLUMNS, EVENT_CANDIDATE_FIELDS, KEYS
 
 
 LOGGER = logging.getLogger(__name__)
@@ -35,6 +35,8 @@ def _dtype(name: str) -> type[pl.DataType] | pl.DataType:
         return pl.Date
     if name in {"timestamp", "underlying_timestamp", "cut_at_utc"}:
         return _UTC_MS
+    if name == "tie_candidates":
+        return pl.List(pl.Struct({field: _dtype(field) for field in EVENT_CANDIDATE_FIELDS}))
     if name == "available_at":
         return pl.UInt64
     return pl.Int64 if name in _INTEGERS else pl.Float64
@@ -52,6 +54,13 @@ _MEASURES = {
 
 def quality_counts(frame: pl.DataFrame) -> dict[str, int]:
     """Count cells, including all-null SDK columns, without treating keys or PIT as measures."""
+    if "tie_candidates" in frame.columns and frame["tie_candidates"].list.len().sum():
+        # Count the actual source values, not the unresolved row's empty quote fields.
+        tied = pl.col("tie_candidates").list.len() > 0
+        frame = pl.concat([
+            frame.filter(~tied).select(EVENT_CANDIDATE_FIELDS),
+            pl.concat(frame.filter(tied)["tie_candidates"]).struct.unnest(),
+        ])
     measures = [name for name in frame.columns if name in _MEASURES]
     if frame.is_empty() or not measures:
         return {"null_values": 0, "nan_values": 0, "zero_values": 0}
@@ -195,6 +204,10 @@ class EventAccumulator:
             pl.col("timestamp") == pl.col("timestamp").max().over(*_CONTRACT, bucket)
         ).unique()
 
+    def contracts_since(self, start: datetime) -> set[tuple[float, str]]:
+        recent = self._latest.filter(pl.col("timestamp") >= start.astimezone(timezone.utc))
+        return set(recent.select("strike", "right").iter_rows())
+
     def cut(self, cut_utc: datetime) -> pl.DataFrame:
         if cut_utc.tzinfo is None or cut_utc.astimezone(EASTERN).date() != self.data_date:
             raise ValueError("EVENT 截点必须有时区且属于当前美东交易日")
@@ -207,14 +220,25 @@ class EventAccumulator:
         last = prior.filter(pl.col("timestamp") == pl.col("timestamp").max().over(_CONTRACT))
         self._latest = pl.concat([last, self._latest.filter(~before)])
         tied = last.select(_CONTRACT).is_duplicated()
+        resolved = last.filter(~tied).with_columns(
+            pl.lit([], dtype=_dtype("tie_candidates")).alias("tie_candidates")
+        )
         if tied.any():
-            conflict = last.filter(tied).select(*_CONTRACT, "timestamp")
-            self.issues.append(
-                f"TIE_UNRESOLVED cut={cut_utc} candidates={conflict.height} "
-                f"example={conflict.row(0, named=True)}"
+            # Keep a whole tie under one replacement key. Array order is not market order.
+            conflict = last.filter(tied).sort(EVENT_CANDIDATE_FIELDS)
+            groups = conflict.group_by(*_CONTRACT, "timestamp").agg(
+                pl.struct(EVENT_CANDIDATE_FIELDS).alias("tie_candidates")
+            ).with_columns(
+                pl.lit(0, dtype=pl.UInt64).alias("available_at"),
+                pl.lit("UNKNOWN").alias("availability_type"),
             )
-            last = last.filter(~tied)
-        return last.with_columns(
+            self.issues.append(
+                f"TIE_UNRESOLVED cut={cut_utc.astimezone(EASTERN):%H:%M} "
+                f"contracts={groups.height} candidates={conflict.height}"
+            )
+            # No individual quote is authoritative when the last millisecond is tied.
+            resolved = pl.concat([resolved, groups], how="diagonal")
+        return resolved.with_columns(
             pl.lit(cut_utc, dtype=_UTC_MS).alias("cut_at_utc"),
             pl.lit(self.clock_source).alias("clock_source"),
             pl.lit(self.clock_evidence).alias("clock_evidence"),

@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 from datetime import date, datetime, timezone
+from io import BytesIO
 from unittest.mock import Mock
 
 from clickhouse_driver import errors
+from clickhouse_driver.columns.service import read_column, write_column
+from clickhouse_driver.context import Context
 import polars as pl
 import pytest
 
@@ -34,6 +37,7 @@ def _frame(dataset: str) -> pl.DataFrame:
         "cut_at_utc": STAMP.replace(hour=15), "clock_source": "UNKNOWN",
         "clock_evidence": "", "available_at": 0, "availability_type": "UNKNOWN",
         "bid": float("nan"), "ask": float("inf"), "iv_error": float("-inf"),
+        "tie_candidates": [],
     }
     columns = raw.COLUMNS[dataset]
     data = {name: [values.get(name, 0)] * 2 for name in columns}
@@ -42,6 +46,8 @@ def _frame(dataset: str) -> pl.DataFrame:
 
 
 def _dtype(name: str) -> pl.DataType:
+    if name == "tie_candidates":
+        return pl.List(pl.Struct({field: _dtype(field) for field in raw.EVENT_CANDIDATE_FIELDS}))
     kind = raw._TYPES.get(name, "Nullable(Float64)")
     if "DateTime64" in kind:
         return pl.Datetime("ms", "UTC")
@@ -77,6 +83,58 @@ def test_columnar_insert_and_readback_of_all_business_fields(dataset: str) -> No
     assert keys["structure"][-1][0] == key
     if key == "timestamp":
         assert keys["data"][0][-1].microsecond == 123000
+
+
+def _event_with_tie() -> pl.DataFrame:
+    frame = _frame("EVENT")
+    candidates = [
+        (4, 3, None, 0, None, 2, float("nan"), 1, 0, "UNKNOWN"),
+        (8, 4, 1.82, 2, 7, 6, 1.84, 3, 2**63 + 1, "SOURCE"),
+    ]
+    return frame.with_columns(
+        pl.Series("tie_candidates", [[], candidates], dtype=frame.schema["tie_candidates"])
+    )
+
+
+@pytest.mark.parametrize("as_dict", [False, True])
+@pytest.mark.parametrize("with_tie", [False, True])
+def test_event_native_candidate_codec_round_trip(as_dict: bool, with_tie: bool) -> None:
+    frame = _event_with_tie() if with_tie else _frame("EVENT")
+    index = frame.columns.index("tie_candidates")
+    context = Context()
+    context.settings = {"allow_experimental_object_type": as_dict}
+    context.client_settings = {"use_numpy": False, "namedtuple_as_json": as_dict}
+    spec = raw._TYPES["tie_candidates"]
+    buf = BytesIO()
+
+    def execute(query, values, **kwargs):
+        if query.startswith("INSERT"):
+            write_column(context, "tie_candidates", spec, values[index], buf)
+            return frame.height
+        buf.seek(0)
+        result = _columns(frame)
+        result[index] = read_column(context, spec, frame.height, buf)
+        if with_tie:
+            assert isinstance(result[index][1][0], dict if as_dict else tuple)
+        return result
+
+    client = Mock()
+    client.execute.side_effect = execute
+    raw.RawStorage(CONFIG, client).write_batch("EVENT", frame)
+    assert client.execute.call_count == 2
+
+
+@pytest.mark.parametrize("field,replacement", [
+    ("ask", None), ("bid", 0.0), ("available_at", 123), ("availability_type", "SOURCE"),
+])
+def test_event_candidate_readback_detects_changed_quote_or_pit(field, replacement) -> None:
+    frame = _event_with_tie()
+    bad = _columns(frame)
+    bad[frame.columns.index("tie_candidates")][1][0][field] = replacement
+    client = Mock()
+    client.execute.side_effect = [frame.height, bad]
+    with pytest.raises(RuntimeError, match="回读不一致"):
+        raw.RawStorage(CONFIG, client).write_batch("EVENT", frame)
 
 
 @pytest.mark.parametrize("bad_col", ["bid", "ask", "strike", "available_at", "underlying_timestamp"])
@@ -236,6 +294,22 @@ def test_subset_validation_needs_only_requested_tables_and_progress() -> None:
     raw.RawStorage(CONFIG, client).validate(selected)
     for call in client.execute.call_args_list:
         assert set(call.args[1]["tables"]) == required
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_event_requires_named_candidate_array_with_pit(missing: bool) -> None:
+    tables, columns = _metadata()
+    candidates = next(field for field in columns if field[1] == "tie_candidates")
+    assert candidates[0] == raw.TABLES["EVENT"]
+    assert candidates[3:] == ["", ""]
+    if missing:
+        columns.remove(candidates)
+    else:
+        candidates[2] = candidates[2].replace("available_at UInt64", "available_at Int64")
+    client = Mock()
+    client.execute.side_effect = [tables, columns]
+    with pytest.raises(RuntimeError, match="tie_candidates"):
+        raw.RawStorage(CONFIG, client).validate(frozenset({"EVENT"}))
 
 
 @pytest.mark.parametrize("missing", [raw.TABLES["IV"], raw._PROGRESS])

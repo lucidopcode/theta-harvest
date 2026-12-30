@@ -169,13 +169,46 @@ def test_event_tie_does_not_choose_by_return_order_or_hide_other_contracts():
     events.feed(pl.DataFrame([QUOTE, dict(QUOTE, right="PUT")]))
     events.feed(pl.DataFrame([dict(QUOTE, bid=1.80)]))
     first = events.cut(CUT)
-    assert first["right"].to_list() == ["PUT"]
-    assert first["clock_source"].item() == "SIP"
-    assert first["clock_evidence"].item() == "test fixture"
+    assert set(first["right"]) == {"CALL", "PUT"}
+    assert first["clock_source"].to_list() == ["SIP", "SIP"]
+    assert first["clock_evidence"].to_list() == ["test fixture", "test fixture"]
+    put = first.filter(pl.col("right") == "PUT").row(0, named=True)
+    call = first.filter(pl.col("right") == "CALL").row(0, named=True)
+    assert put["tie_candidates"] == [] and put["bid"] == QUOTE["bid"]
+    assert call["bid"] is call["ask"] is None
+    assert call["timestamp"] == TICK and call["cut_at_utc"] == CUT
+    assert [q["bid"] for q in call["tie_candidates"]] == [1.80, 1.81]
+    assert quality_counts(first) == {"null_values": 3, "nan_values": 0, "zero_values": 6}
     assert "TIE_UNRESOLVED" in events.issues[0]
     events.feed(pl.DataFrame([dict(QUOTE, timestamp=TICK + timedelta(minutes=1))]))
-    assert events.cut(CUT + timedelta(hours=1)).height == 2
+    later = events.cut(CUT + timedelta(hours=1))
+    assert later.height == 2 and later["tie_candidates"].list.len().sum() == 0
     assert len(events.issues) == 1
+
+
+def test_event_keeps_all_distinct_tied_payloads_and_pit_in_stable_order():
+    a = dict(QUOTE, bid_size=486, available_at=42)
+    b = dict(QUOTE, bid_size=474, available_at=None)
+    c = dict(QUOTE, ask_condition=7, available_at=None)
+    snapshots = []
+    for rows in ([a, b, c, a], [c, b, a]):
+        acc = EventAccumulator(**OPTIONS)
+        acc.feed(pl.DataFrame(rows))
+        acc.feed(pl.DataFrame([dict(QUOTE, timestamp=CUT)]))
+        first = acc.cut(CUT)
+        assert first.height == 1
+        item = first.row(0, named=True)
+        assert item["available_at"] == 0 and item["availability_type"] == "UNKNOWN"
+        candidates = item["tie_candidates"]
+        assert len(candidates) == 3
+        assert {r["bid_size"] for r in candidates} == {0, 474, 486}
+        assert all(r["ask_size"] is None for r in candidates)
+        assert {(r["available_at"], r["availability_type"]) for r in candidates} == {
+            (0, "UNKNOWN"), (42, "SOURCE")
+        }
+        snapshots.append(first)
+        assert acc.cut(CUT + timedelta(hours=1))["tie_candidates"].to_list() == [[]]
+    assert_frame_equal(*snapshots)
 
 
 def test_event_no_prior_quote_day_boundary_and_clock_evidence(caplog):

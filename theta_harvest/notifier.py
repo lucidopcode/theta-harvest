@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from datetime import date
 import logging
-import socket
 import traceback
 from typing import Any
 
@@ -54,7 +53,6 @@ class LarkNotifier:
         message = "\n".join(
             (
                 "ThetaData harvest error",
-                f"hostname: {socket.gethostname()}",
                 f"storage mode: {self.storage}",
                 f"start/end date: {self.start_date} / {self.end_date}",
                 f"context: {context or 'none'}",
@@ -77,7 +75,7 @@ class LarkNotifier:
         if self.summary is None:
             return
         text = self.summary.format(self.storage, self.start_date, self.end_date, elapsed)
-        text = self._redact(f"{text}\n主机 {socket.gethostname()}")
+        text = self._redact(text)
         page = 1
         while text:
             prefix = "" if page == 1 else f"ThetaData 采集汇总（续 {page}）\n"

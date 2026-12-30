@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import date
+from operator import itemgetter
 import re
 from threading import Lock
 from typing import Any
@@ -29,6 +30,7 @@ _QUOTE = (
     "ask_size", "ask_exchange", "ask", "ask_condition",
 )
 _PIT = ("available_at", "availability_type")
+EVENT_CANDIDATE_FIELDS = (*_QUOTE, *_PIT)
 _FIELDS = {
     "ACTIVITY": ("request_type",),
     "QUOTE": ("timestamp", *_QUOTE),
@@ -47,6 +49,7 @@ _FIELDS = {
     "EVENT": ("cut_at_utc", "timestamp", *_QUOTE, "clock_source", "clock_evidence"),
 }
 COLUMNS = {name: (*_CONTRACT, *fields, *_PIT) for name, fields in _FIELDS.items()}
+COLUMNS["EVENT"] += ("tie_candidates",)
 _KEY = ("ticker", "data_date", "expiration", "right", "strike", "symbol")
 KEYS = {
     name: (*_KEY, {"ACTIVITY": "request_type", "EVENT": "cut_at_utc"}.get(name, "timestamp"))
@@ -82,6 +85,9 @@ _TYPES = {
     "retry_count": "UInt16",
     "updated_at": "DateTime64(6, 'UTC')",
 }
+_TYPES["tie_candidates"] = "Array(Tuple(" + ", ".join(
+    f"{name} {_TYPES.get(name, 'Nullable(Float64)')}" for name in EVENT_CANDIDATE_FIELDS
+) + "))"
 _DEFAULTS = {
     "updated_at": "now64(6, 'UTC')",
     "available_at": "0",
@@ -217,6 +223,11 @@ class RawStorage:
     def _insert(
         self, table: str, names: tuple[str, ...], columns: list[list]
     ) -> Exception | None:
+        if table == TABLES["EVENT"]:
+            # Polars exports structs as dicts. The native Tuple codec expects positional values.
+            candidate = itemgetter(*EVENT_CANDIDATE_FIELDS)
+            index = names.index("tie_candidates")
+            columns[index] = [[candidate(item) for item in group] for group in columns[index]]
         # Keep uncertain delivery distinct from a definitive rejection by the server.
         try:
             self.client.execute(

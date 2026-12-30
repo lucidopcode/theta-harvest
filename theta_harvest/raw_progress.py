@@ -20,7 +20,7 @@ DATASETS = ("ACTIVITY", *MINUTES, "OI", "EVENT")
 # Bump the relevant version for a semantic change that doesn't change field names.
 MAPPING = "raw-v1"
 CALENDAR = "option-hours-v1"
-OI_RULE = "next-session-v1"
+OI_RULE = "next-session-v2"
 
 
 @dataclass(frozen=True)

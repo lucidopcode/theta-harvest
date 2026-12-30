@@ -82,6 +82,7 @@ def test_all_legacy_days_skipped_still_send_one_summary(monkeypatch, args, stora
 
 
 def test_startup_failure_reports_root_cause_once_and_preserves_exit_code(monkeypatch, args):
+    monkeypatch.setattr("socket.gethostname", lambda: "test-host.compute.internal")
     monkeypatch.setattr(cli, "_all_requested_dates_complete", lambda *_: False)
     monkeypatch.setattr("theta_harvest.pipeline.time.sleep", lambda _: None)
     monkeypatch.setattr(cli, "ThetaClient", Mock(side_effect=TimeoutError("login timeout key-123 pwd-123")))
@@ -90,6 +91,9 @@ def test_startup_failure_reports_root_cause_once_and_preserves_exit_code(monkeyp
     assert cli.main(args) == 1
     assert send.call_count == 2
     alert, summary = (call.args[0] for call in send.call_args_list)
+    for message in (alert, summary):
+        assert "hostname:" not in message and "主机 " not in message
+        assert "test-host.compute.internal" not in message
     assert "harvest error" in alert
     assert "采集汇总" in summary and "未确认 1 项" in summary
     assert "ThetaData 认证" in summary and "TimeoutError: login timeout" in summary

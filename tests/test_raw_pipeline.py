@@ -82,6 +82,7 @@ class MemoryStore:
 
 def client():
     api = Mock()
+    api.option_at_time_quote.return_value = pl.DataFrame()
     api.calendar_on_date.side_effect = lambda date: pl.DataFrame([dict(
         type="weekend" if date.weekday() > 4 else "open", open="09:30", close="16:00"
     )])
@@ -418,6 +419,93 @@ def test_progress_retry_does_not_reinsert_or_refetch_data(monkeypatch, known_clo
     api.option_history_greeks_implied_volatility.assert_called_once()
 
 
+def test_point_hints_shorten_tick_windows_but_never_select_a_tie():
+    store, api = MemoryStore(), client()
+    quote = api.option_history_quote.side_effect(interval="1m", start_time=None, end_time=None)
+    windows = []
+
+    def point(time_of_day, **kw):
+        at = datetime.combine(DAY, time_of_day, EASTERN)
+        windows.append(at)
+        return quote.with_columns(pl.lit(at).alias("timestamp"))
+
+    def ticks(start_time, end_time, **kw):
+        assert start_time == end_time == windows[-1].time()
+        row = quote.with_columns(pl.lit(windows[-1]).alias("timestamp"))
+        return pl.concat([row, row.with_columns(pl.lit(2, dtype=pl.Int64).alias("bid_size"))])
+
+    api.option_at_time_quote.side_effect = point
+    api.option_history_quote.side_effect = ticks
+    assert selected(store, api, "EVENT") == 1
+    assert len(windows) == api.option_history_quote.call_count == 8
+    saved = pl.concat(store.batches["EVENT"])
+    assert saved.height == 8 and saved["tie_candidates"].list.len().to_list() == [2] * 8
+    assert saved["bid_size"].null_count() == 8
+    assert (saved["timestamp"] < saved["cut_at_utc"]).all()
+    row = store.state("EVENT")
+    assert row["status"] == "PARTIAL" and "TIE_UNRESOLVED" in row["last_error"]
+    assert "CLOCK_UNKNOWN" in row["last_error"] and "NO_PRIOR_QUOTE" not in row["last_error"]
+
+
+def test_oversized_point_window_halves_actual_width_at_millisecond_precision(known_clock):
+    store, api = MemoryStore(), client()
+    quote = api.option_history_quote.side_effect(interval="1m", start_time=None, end_time=None)
+    at = datetime.combine(DAY, time(10, 26, 59, 999000), EASTERN)
+    row = quote.with_columns(pl.lit(at).alias("timestamp"))
+    api.option_at_time_quote.return_value = row
+    windows = []
+
+    def ticks(start_time, end_time, **kw):
+        windows.append((start_time, end_time))
+        if len(windows) == 1:
+            raise ResponseTooLarge()
+        return row if start_time <= at.time() <= end_time else pl.DataFrame()
+
+    api.option_history_quote.side_effect = ticks
+    assert selected(store, api, "EVENT") == 0
+    assert windows[:3] == [
+        (at.time(), time(10, 29, 59, 999000)),
+        (at.time(), time(10, 28, 29, 999000)),
+        (time(10, 28, 30), time(10, 29, 59, 999000)),
+    ]
+
+
+@pytest.mark.parametrize("invalid", ["missing_ticks", "timeout", "incomplete", "boundary"])
+def test_point_failure_or_inconsistent_hint_recovers_from_ticks(invalid, known_clock):
+    store, api = MemoryStore(), client()
+    quote = api.option_history_quote.side_effect(interval="1m", start_time=None, end_time=None)
+    if invalid == "timeout":
+        api.option_at_time_quote.side_effect = TimeoutError("point timed out")
+    else:
+        hint = time(10, 30) if invalid == "boundary" else time(10, 29)
+        points = quote.with_columns(pl.lit(datetime.combine(DAY, hint, EASTERN)).alias("timestamp"))
+        if invalid == "incomplete":
+            points = points.with_columns(pl.lit(12.5).alias("strike"))
+        api.option_at_time_quote.return_value = points
+
+    assert selected(store, api, "EVENT") == 0
+    assert store.state("EVENT")["row_count"] == 8
+    result = pl.concat(store.batches["EVENT"])
+    assert result["timestamp"].unique().to_list() == [datetime.combine(DAY, time(9, 31), EASTERN)]
+    first = api.option_history_quote.call_args_list[0].kwargs
+    assert first["start_time"] == (time(10, 29) if invalid == "missing_ticks" else time(9, 30))
+    if invalid == "timeout":
+        api.option_at_time_quote.assert_called_once()
+
+
+def test_missing_first_cut_cannot_be_hidden_by_later_quotes(known_clock):
+    store, api = MemoryStore(), client()
+    quote = api.option_history_quote.side_effect(interval="1m", start_time=None, end_time=None)
+    late = datetime.combine(DAY, time(11, 2), EASTERN)
+    row = quote.with_columns(pl.lit(late).alias("timestamp"))
+    api.option_history_quote.side_effect = lambda start_time, end_time, **kw: (
+        row if start_time <= late.time() <= end_time else pl.DataFrame()
+    )
+    assert selected(store, api, "EVENT") == 1
+    assert store.state("EVENT")["row_count"] == 7
+    assert store.state("EVENT")["last_error"] == "NO_PRIOR_QUOTE=1"
+
+
 def test_interrupted_event_restarts_from_open_and_preserves_earlier_datasets(known_clock):
     store, api = MemoryStore(), client()
     quote = api.option_history_quote.side_effect
@@ -497,11 +585,154 @@ def test_incomplete_morning_report_keeps_wildcard_discovery_open(report_morning)
             source(**kw) if expiration == EXP else pl.DataFrame()
         )
     assert run(store, api) == 1
-    states = [r["status"] for r in store.rows.values() if r["dataset"] == "OI" and r["shard_key"] != "DAY"]
-    assert states == ["PENDING_OI", "PENDING_OI"]
+    assert oi_leaves(store)[EXP]["status"] == "COMPLETE"
+    assert oi_leaves(store)[extra_exp]["status"] == "PENDING_OI"
+    assert store.state("OI", "DAY")["status"] == "PENDING_OI"
+    # Old progress is a discovery hint, even when the rule change invalidates its status.
+    oi_leaves(store)[extra_exp]["request_signature"] = "old"
     api.option_history_open_interest.reset_mock()
-    assert run(store, api) == 1
-    assert api.option_history_open_interest.call_args_list[0].kwargs["expiration"] == "*"
+    assert selected(store, api, "OI") == 1
+    assert [c.kwargs["expiration"] for c in api.option_history_open_interest.call_args_list] == ["*", extra_exp]
+
+    late = client()
+    new_exp = date(2020, 2, 7)
+    late.option_history_open_interest.return_value = pl.concat([
+        report, report.with_columns(pl.lit(str(extra_exp)).alias("expiration")),
+        report.with_columns(pl.lit(str(new_exp)).alias("expiration")),
+    ])
+    assert selected(store, late, "OI") == 0
+    late.option_history_open_interest.assert_called_once()
+    assert set(oi_leaves(store)) == {EXP, extra_exp, new_exp}
+    assert store.state("OI", "DAY")["row_count"] == 3
+    assert all(row["status"] == "COMPLETE" for row in oi_leaves(store).values())
+
+
+def oi_leaves(store):
+    return {r["expiration"]: r for r in store.rows.values()
+            if r["dataset"] == "OI" and r["shard_key"] != "DAY"}
+
+
+@pytest.mark.parametrize("expiry, returned, expected", [
+    (DAY, False, "NO_DATA"), (DAY, True, "COMPLETE"), (REPORT, False, "PENDING_OI"),
+])
+def test_oi_only_uses_prior_activity_and_checks_missing_expiry(report_morning, expiry, returned, expected):
+    store, activity = MemoryStore(), client()
+    seed = activity.option_list_contracts.return_value
+    activity.option_list_contracts.return_value = pl.concat([
+        seed, seed.with_columns(pl.lit(str(expiry)).alias("expiration"))
+    ])
+    assert selected(store, activity, "ACTIVITY") == 0
+    api = client()
+    report = api.option_history_open_interest.return_value
+    fallback = report.with_columns(pl.lit(str(expiry)).alias("expiration")) if returned else pl.DataFrame()
+    api.option_history_open_interest.side_effect = [report, fallback]
+    assert selected(store, api, "OI") == int(expected == "PENDING_OI")
+    api.option_list_contracts.assert_not_called()
+    assert [c.kwargs["expiration"] for c in api.option_history_open_interest.call_args_list] == ["*", expiry]
+    leaves = oi_leaves(store)
+    assert leaves[EXP]["status"] == "COMPLETE"
+    assert leaves[expiry]["status"] == expected
+    assert leaves[expiry]["row_count"] == int(returned)
+    assert store.state("OI", "DAY")["row_count"] == 1 + int(returned)
+    if expected == "NO_DATA":
+        assert leaves[expiry]["last_error"] == "NO_MESSAGE_AFTER_EXPIRY"
+        assert store.state("OI", "DAY")["status"] == "COMPLETE"
+
+
+@pytest.mark.parametrize("dataset,missing_side", [("BAR", "quote"), ("QUOTE", "trade")])
+def test_oi_partial_rerun_uses_other_activity_side(report_morning, dataset, missing_side):
+    store, activity = MemoryStore(), client()
+    seed = activity.option_list_contracts.return_value
+    extra = date(2020, 1, 24)
+    both = pl.concat([seed, seed.with_columns(pl.lit(str(extra)).alias("expiration"))])
+    activity.option_list_contracts.side_effect = lambda request_type, **kw: (
+        both if request_type == missing_side else seed
+    )
+    assert selected(store, activity, "ACTIVITY") == 0
+    api = client()
+    api.option_history_open_interest.side_effect = [
+        api.option_history_open_interest.return_value, pl.DataFrame()
+    ]
+    api.option_history_ohlc.side_effect = lambda expiration, **kw: (
+        api.option_history_ohlc.return_value if expiration == EXP else pl.DataFrame()
+    )
+    quote = api.option_history_quote.side_effect
+    api.option_history_quote.side_effect = lambda expiration, **kw: (
+        quote(**kw) if expiration == EXP else pl.DataFrame()
+    )
+    assert selected(store, api, dataset, "OI") == 1
+    assert oi_leaves(store)[extra]["status"] == "PENDING_OI"
+    assert store.state("OI", "DAY")["status"] == "PENDING_OI"
+
+
+def test_report_day_wildcard_cannot_confirm_its_own_coverage(report_morning):
+    store = MemoryStore()
+    for _ in range(2):
+        api = client()
+        assert selected(store, api, "OI") == 1
+        api.option_history_open_interest.assert_called_once()
+        assert oi_leaves(store)[EXP]["status"] == "COMPLETE"
+        assert store.state("OI", "DAY")["status"] == "PENDING_OI"
+    bad = client()
+    bad.option_history_open_interest.side_effect = ValueError("report unavailable")
+    assert selected(store, bad, "OI") == 1
+    assert oi_leaves(store)[EXP]["status"] == "COMPLETE"
+    assert store.state("OI", "DAY")["status"] == "PARTIAL"
+    assert "report unavailable" in store.state("OI", "DAY")["last_error"]
+    assert selected(store, client(), "ACTIVITY") == 0
+    assert selected(store, client(), "OI") == 0
+
+
+def test_report_day_expired_series_alone_does_not_prove_publication(report_morning):
+    store, api = MemoryStore(), client()
+    api.option_list_contracts.return_value = api.option_list_contracts.return_value.with_columns(
+        pl.lit(str(DAY)).alias("expiration")
+    )
+    api.option_history_open_interest.return_value = pl.DataFrame()
+    assert selected(store, api, "ACTIVITY", "OI") == 1
+    assert oi_leaves(store)[DAY]["status"] == "PENDING_OI"
+    assert "OI" not in store.batches
+
+
+def test_expired_series_request_failure_is_not_no_data(report_morning):
+    store, api = MemoryStore(), client()
+    seed = api.option_list_contracts.return_value
+    api.option_list_contracts.return_value = pl.concat([
+        seed, seed.with_columns(pl.lit(str(DAY)).alias("expiration"))
+    ])
+    api.option_history_open_interest.side_effect = [
+        api.option_history_open_interest.return_value, ValueError("missing response")
+    ]
+    assert selected(store, api, "ACTIVITY", "OI") == 1
+    assert oi_leaves(store)[EXP]["status"] == "COMPLETE"
+    assert oi_leaves(store)[DAY]["status"] == "FAILED"
+    assert store.state("OI", "DAY")["status"] == "PARTIAL"
+    assert "missing response" in store.state("OI", "DAY")["last_error"]
+
+
+def test_empty_wildcard_keeps_discovery_open_even_with_valid_fallback(report_morning):
+    store, api = MemoryStore(), client()
+    api.option_history_open_interest.side_effect = [
+        pl.DataFrame(), api.option_history_open_interest.return_value
+    ]
+    assert selected(store, api, "ACTIVITY", "OI") == 1
+    assert oi_leaves(store)[EXP]["status"] == "COMPLETE"
+    assert store.state("OI", "DAY")["status"] == "PENDING_OI"
+    assert selected(store, client(), "OI") == 0
+
+
+def test_future_oi_report_stays_pending_without_query(monkeypatch):
+    class AfterClose(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.combine(DAY, time(20), EASTERN).astimezone(tz)
+
+    monkeypatch.setattr("theta_harvest.raw_pipeline.datetime", AfterClose)
+    store, api = MemoryStore(), client()
+    assert selected(store, api, "ACTIVITY", "OI") == 1
+    api.option_history_open_interest.assert_not_called()
+    assert oi_leaves(store)[EXP]["status"] == "PENDING_OI"
+    assert store.state("OI", "DAY")["status"] == "PENDING_OI"
 
 
 def test_expired_on_position_day_does_not_fabricate_oi_or_wait_forever(known_clock):
