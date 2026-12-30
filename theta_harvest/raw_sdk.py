@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from email.utils import parsedate_to_datetime
@@ -51,6 +52,14 @@ class Session:
     report_date: date | None
 
 
+@dataclass
+class _Timing:
+    calls: int = 0
+    seconds: float = 0.0
+    active: int = 0
+    peak: int = 0
+
+
 def _dates(frame: pl.DataFrame, column: str) -> set[date]:
     if frame.is_empty():
         return set()
@@ -93,6 +102,37 @@ class RawSDK:
         self._strikes: dict[tuple[str, date], list[float]] = {}
         self._pause_lock = Lock()
         self._pause_until = 0.0
+        self._timing_lock = Lock()
+        self.reset_timings()
+
+    def reset_timings(self) -> None:
+        with self._timing_lock:
+            self._timings = {"total": _Timing()}
+
+    def timings(self) -> dict[str, dict[str, int | float]]:
+        """Snapshot actual SDK attempts. Overlapping calls contribute their full durations."""
+        with self._timing_lock:
+            return {
+                name: {"calls": t.calls, "seconds": t.seconds, "peak": t.peak}
+                for name, t in self._timings.items()
+            }
+
+    def _timed_request(self, name: str, method: Callable[..., Any], params: dict[str, Any]) -> Any:
+        with self._timing_lock:
+            counters = self._timings["total"], self._timings.setdefault(name, _Timing())
+            for t in counters:
+                t.calls += 1
+                t.active += 1
+                t.peak = max(t.peak, t.active)
+        started = monotonic()
+        try:
+            return method(**params)
+        finally:
+            elapsed = monotonic() - started
+            with self._timing_lock:
+                for t in counters:
+                    t.active -= 1
+                    t.seconds += elapsed
 
     @property
     def requests(self) -> int:
@@ -114,7 +154,7 @@ class RawSDK:
             self._counts.requests = self.requests + 1
             self._counts.retries = self.retries + int(attempt > 1)
             try:
-                response = method(**params)
+                response = self._timed_request(name, method, params)
             except NoDataFoundError:
                 return pl.DataFrame()
             except (ResponseTooLarge, AccessDenied, ValueError, TypeError, pl.exceptions.PolarsError):

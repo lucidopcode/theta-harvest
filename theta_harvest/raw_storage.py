@@ -8,7 +8,7 @@ import re
 from threading import Lock
 from typing import Any
 
-from clickhouse_driver import Client, errors
+from clickhouse_driver import Client
 import polars as pl
 
 from .config import ClickHouseConfig
@@ -64,7 +64,6 @@ _PROGRESS_DEFAULTS = {
     "expiration": date(1970, 1, 1), "row_count": 0, "retry_count": 0, "elapsed_ms": 0,
     "last_error": "",
 }
-_VERIFY_ROWS = 25_000
 _TYPES = {
     **dict.fromkeys(
         ("ticker", "symbol", "right", "clock_source", "dataset", "source_symbol",
@@ -109,17 +108,26 @@ def _normalize(expression: str) -> str:
 class RawStorage:
     def __init__(self, config: ClickHouseConfig, client: Any = None) -> None:
         if client is None:
-            client = Client(
+            options = dict(
                 host=config.host, port=config.port, user=config.user, password=config.password,
                 database="us_market", compression=True, connect_timeout=10, send_receive_timeout=900,
             )
-        self.client = client
-        # The native driver allows only one outstanding query on a connection.
+            self.client = Client(**options)
+            self._writer = Client(**options)
+        else:
+            self.client = self._writer = client
+        # Native connections can only run one query at a time. Keep progress independent of batches.
         self._lock = Lock()
+        self._writer_lock = self._lock if self._writer is self.client else Lock()
 
     def close(self) -> None:
-        with self._lock:
-            self.client.disconnect()
+        try:
+            with self._lock:
+                self.client.disconnect()
+        finally:
+            if self._writer is not self.client:
+                with self._writer_lock:
+                    self._writer.disconnect()
 
     def validate(self, datasets: frozenset[str] | None = None) -> None:
         """Check the installed schema without creating or changing anything."""
@@ -220,47 +228,25 @@ class RawStorage:
             schema={"symbol": pl.String, "expiration": pl.Date, "strike": pl.Float64, "right": pl.String},
         )
 
-    def _insert(
-        self, table: str, names: tuple[str, ...], columns: list[list]
-    ) -> Exception | None:
+    @staticmethod
+    def _insert(client: Client, table: str, names: tuple[str, ...], columns: list[list]) -> None:
         if table == TABLES["EVENT"]:
             # Polars exports structs as dicts. The native Tuple codec expects positional values.
             candidate = itemgetter(*EVENT_CANDIDATE_FIELDS)
             index = names.index("tie_candidates")
             columns[index] = [[candidate(item) for item in group] for group in columns[index]]
-        # Keep uncertain delivery distinct from a definitive rejection by the server.
-        try:
-            self.client.execute(
-                f"INSERT INTO us_market.{table} ({_names(names)}) VALUES",
-                columns, columnar=True, types_check=False,
-            )
-        except (OSError, EOFError, errors.NetworkError, errors.SocketTimeoutError) as exc:
-            return exc
-        except errors.ServerException as exc:
-            if exc.code in (
-                errors.ErrorCodes.TIMEOUT_EXCEEDED, errors.ErrorCodes.SOCKET_TIMEOUT,
-                errors.ErrorCodes.NETWORK_ERROR,
-            ):
-                return exc
-            raise
-        return None
+        inserted = client.execute(
+            f"INSERT INTO us_market.{table} ({_names(names)}) VALUES",
+            columns, columnar=True, types_check=False, settings={"async_insert": 0},
+        )
+        if inserted != len(columns[0]):
+            raise RuntimeError(f"ClickHouse 写入未确认: {table} 预期 {len(columns[0])} 行，返回 {inserted}")
 
     def save_progress(self, row: dict) -> None:
         record = {**_PROGRESS_DEFAULTS, **row}
         values = tuple(record[name] for name in _PROGRESS_COLUMNS)
         with self._lock:
-            uncertain = self._insert(_PROGRESS, _PROGRESS_COLUMNS, [[value] for value in values])
-            if uncertain is None and record["shard_key"] != "DAY":
-                return
-            where = " AND ".join(f"`{name}` = %({name})s" for name in _PROGRESS_KEY)
-            rows = self.client.execute(
-                f"SELECT {_names(_PROGRESS_COLUMNS)} FROM us_market.{_PROGRESS} FINAL WHERE {where}",
-                {name: record[name] for name in _PROGRESS_KEY},
-            )
-            if rows != [values]:
-                raise RuntimeError(
-                    f"ClickHouse 进度回读不一致: {record['dataset']} {record['shard_key']}"
-                ) from uncertain
+            self._insert(self.client, _PROGRESS, _PROGRESS_COLUMNS, [[value] for value in values])
 
     def write_batch(self, dataset: str, frame: pl.DataFrame) -> None:
         if frame.is_empty():
@@ -272,36 +258,7 @@ class RawStorage:
         batch = frame.select(names)
         if batch.select(keys).is_duplicated().any():
             raise ValueError(f"{dataset} 批次存在重复业务键")
-        with self._lock:
-            uncertain = self._insert(
-                TABLES[dataset], names, [batch[name].to_list() for name in names]
+        with self._writer_lock:
+            self._insert(
+                self._writer, TABLES[dataset], names, [batch[name].to_list() for name in names]
             )
-            for part in batch.iter_slices(_VERIFY_ROWS):
-                if not self._matches(dataset, part):
-                    raise RuntimeError(
-                        f"ClickHouse 批次回读不一致: {TABLES[dataset]} 预期 {part.height} 行"
-                    ) from uncertain
-
-    def _matches(self, dataset: str, part: pl.DataFrame) -> bool:
-        keys = KEYS[dataset]
-        # Native external data preserves DateTime64 milliseconds and avoids a huge SQL IN list.
-        key_table = {
-            "name": "_raw_keys",
-            "structure": [(key, _TYPES[key]) for key in keys],
-            "data": part.select(keys).rows(),
-        }
-        rows = self.client.execute(
-            f"SELECT {_names(COLUMNS[dataset])} FROM us_market.{TABLES[dataset]} FINAL "
-            "WHERE ticker IN %(tickers)s AND data_date BETWEEN %(start)s AND %(end)s "
-            f"AND ({_names(keys)}) IN (SELECT {_names(keys)} FROM _raw_keys)",
-            {
-                "tickers": tuple(part["ticker"].unique()),
-                "start": part["data_date"].min(), "end": part["data_date"].max(),
-            },
-            external_tables=[key_table], columnar=True,
-        )
-        if not rows or len(rows[0]) != part.height:
-            return False
-        actual = pl.DataFrame(rows, schema=part.schema, orient="col")
-        # Polars distinguishes NULL from NaN and considers two NaNs equal.
-        return actual.sort(keys).equals(part.sort(keys), null_equal=True)

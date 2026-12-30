@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timezone
 from io import BytesIO
+from threading import Event
 from unittest.mock import Mock
 
 from clickhouse_driver import errors
@@ -59,30 +61,19 @@ def _dtype(name: str) -> pl.DataType:
     }.get(kind, pl.String)
 
 
-def _columns(frame: pl.DataFrame) -> list[tuple]:
-    return list(zip(*frame.rows()))
-
-
 @pytest.mark.parametrize("dataset", raw.TABLES)
-def test_columnar_insert_and_readback_of_all_business_fields(dataset: str) -> None:
+def test_single_synchronous_insert_of_all_business_fields(dataset: str) -> None:
     frame = _frame(dataset)
     client = Mock()
-    client.execute.side_effect = [frame.height, _columns(frame.reverse())]
+    client.execute.return_value = frame.height
     storage = raw.RawStorage(CONFIG, client)
     storage.write_batch(dataset, frame.with_columns(pl.lit(STAMP).alias("updated_at")))
-    insert, verify = client.execute.call_args_list
+    client.execute.assert_called_once()
+    insert = client.execute.call_args
     assert insert.args[0].startswith(f"INSERT INTO us_market.{raw.TABLES[dataset]} (")
-    assert insert.kwargs == {"columnar": True, "types_check": False}
-    assert "updated_at" not in insert.args[0] + verify.args[0]
+    assert insert.kwargs == {"columnar": True, "types_check": False, "settings": {"async_insert": 0}}
+    assert "updated_at" not in insert.args[0]
     assert pl.DataFrame(insert.args[1], schema=frame.schema, orient="col").equals(frame)
-    assert " FINAL " in verify.args[0]
-    assert verify.kwargs["columnar"]
-    keys = verify.kwargs["external_tables"][0]
-    assert keys["data"] == frame.select(raw.KEYS[dataset]).rows()
-    key = {"ACTIVITY": "request_type", "EVENT": "cut_at_utc"}.get(dataset, "timestamp")
-    assert keys["structure"][-1][0] == key
-    if key == "timestamp":
-        assert keys["data"][0][-1].microsecond == 123000
 
 
 def _event_with_tie() -> pl.DataFrame:
@@ -107,66 +98,48 @@ def test_event_native_candidate_codec_round_trip(as_dict: bool, with_tie: bool) 
     spec = raw._TYPES["tie_candidates"]
     buf = BytesIO()
 
-    def execute(query, values, **kwargs):
-        if query.startswith("INSERT"):
-            write_column(context, "tie_candidates", spec, values[index], buf)
-            return frame.height
-        buf.seek(0)
-        result = _columns(frame)
-        result[index] = read_column(context, spec, frame.height, buf)
-        if with_tie:
-            assert isinstance(result[index][1][0], dict if as_dict else tuple)
-        return result
-
     client = Mock()
-    client.execute.side_effect = execute
+    client.execute.return_value = frame.height
     raw.RawStorage(CONFIG, client).write_batch("EVENT", frame)
-    assert client.execute.call_count == 2
+    client.execute.assert_called_once()
+    write_column(context, "tie_candidates", spec, client.execute.call_args.args[1][index], buf)
+    buf.seek(0)
+    result = read_column(context, spec, frame.height, buf)
+    if with_tie:
+        assert isinstance(result[1][0], dict if as_dict else tuple)
+    assert pl.Series("tie_candidates", result, dtype=frame.schema["tie_candidates"]).equals(
+        frame["tie_candidates"]
+    )
 
 
-@pytest.mark.parametrize("field,replacement", [
-    ("ask", None), ("bid", 0.0), ("available_at", 123), ("availability_type", "SOURCE"),
+@pytest.mark.parametrize("failure", [
+    TimeoutError(), EOFError(), errors.SocketTimeoutError("read timeout"),
+    errors.NetworkError("disconnected"),
+    errors.ServerException("timeout", code=errors.ErrorCodes.TIMEOUT_EXCEEDED),
+    errors.ServerException("rejected"),
 ])
-def test_event_candidate_readback_detects_changed_quote_or_pit(field, replacement) -> None:
-    frame = _event_with_tie()
-    bad = _columns(frame)
-    bad[frame.columns.index("tie_candidates")][1][0][field] = replacement
+@pytest.mark.parametrize("target", ["batch", "DAY", "leaf"])
+def test_insert_error_propagates_without_readback(target: str, failure: Exception) -> None:
     client = Mock()
-    client.execute.side_effect = [frame.height, bad]
-    with pytest.raises(RuntimeError, match="回读不一致"):
-        raw.RawStorage(CONFIG, client).write_batch("EVENT", frame)
-
-
-@pytest.mark.parametrize("bad_col", ["bid", "ask", "strike", "available_at", "underlying_timestamp"])
-def test_same_row_count_does_not_hide_payload_or_key_difference(bad_col: str) -> None:
-    frame = _frame("GREEKS")
-    bad = _columns(frame)
-    index = frame.columns.index(bad_col)
-    bad[index] = (STAMP if bad_col == "underlying_timestamp" else None, bad[index][1])
-    client = Mock()
-    client.execute.side_effect = [2, bad]
-    with pytest.raises(RuntimeError, match="回读不一致"):
-        raw.RawStorage(CONFIG, client).write_batch("GREEKS", frame)
-
-
-@pytest.mark.parametrize("complete", [False, True])
-def test_uncertain_batch_checks_every_slice_before_confirmation(monkeypatch, complete: bool) -> None:
-    monkeypatch.setattr(raw, "_VERIFY_ROWS", 1)
-    frame = _frame("BAR")
-    client = Mock()
-    client.execute.side_effect = [
-        errors.SocketTimeoutError("read timeout"), _columns(frame.head(1)),
-        _columns(frame.tail(1)) if complete else [],
-    ]
+    client.execute.side_effect = failure
     storage = raw.RawStorage(CONFIG, client)
-    if complete:
-        storage.write_batch("BAR", frame)
-    else:
-        with pytest.raises(RuntimeError, match="回读不一致"):
-            storage.write_batch("BAR", frame)
-    assert [call.args[0].split()[0] for call in client.execute.call_args_list] == [
-        "INSERT", "SELECT", "SELECT",
-    ]
+    with pytest.raises(type(failure)) as caught:
+        if target == "batch":
+            storage.write_batch("BAR", _frame("BAR"))
+        else:
+            storage.save_progress({**PROGRESS, "shard_key": target})
+    assert caught.value is failure
+    client.execute.assert_called_once()
+    assert client.execute.call_args.args[0].startswith("INSERT INTO ")
+
+
+@pytest.mark.parametrize("result", [None, 0, 1])
+def test_missing_or_short_driver_ack_is_not_success(result: int | None) -> None:
+    client = Mock()
+    client.execute.return_value = result
+    with pytest.raises(RuntimeError, match="写入未确认"):
+        raw.RawStorage(CONFIG, client).write_batch("BAR", _frame("BAR"))
+    client.execute.assert_called_once()
 
 
 def test_duplicate_key_or_extra_fields_never_reach_clickhouse() -> None:
@@ -180,23 +153,18 @@ def test_duplicate_key_or_extra_fields_never_reach_clickhouse() -> None:
     client.execute.assert_not_called()
 
 
-def test_progress_uses_full_key_defaults_and_latest_signature_after_timeout() -> None:
+def test_progress_uses_defaults_and_only_reads_on_explicit_request() -> None:
     client = Mock()
-    client.execute.side_effect = [
-        TimeoutError(), [PROGRESS_VALUES], [(*PROGRESS_VALUES, STAMP)],
-        TimeoutError(), [PROGRESS_VALUES],
-    ]
+    client.execute.side_effect = [1, [(*PROGRESS_VALUES, STAMP)]]
     storage = raw.RawStorage(CONFIG, client)
     storage.save_progress({**PROGRESS, "updated_at": STAMP})
+    client.execute.assert_called_once()
     result = storage.progress("NVDA", DAY, DAY, days_only=True)
     assert result[0]["request_signature"] == "signature"
     assert result[0]["updated_at"] == STAMP
-    with pytest.raises(RuntimeError, match="进度回读不一致"):
-        storage.save_progress({**PROGRESS, "request_signature": "revised"})
-    insert, confirm, read = client.execute.call_args_list[:3]
+    insert, read = client.execute.call_args_list
     assert "updated_at" not in insert.args[0]
     assert insert.args[1] == [[value] for value in PROGRESS_VALUES]
-    assert " FINAL " in confirm.args[0] and set(confirm.args[1]) == set(raw._PROGRESS_KEY)
     assert " FINAL " in read.args[0] and "dataset IN %(datasets)s" in read.args[0]
     assert set(read.args[1]["datasets"]) == {"ALL", *raw.TABLES}
     assert "source_symbol = %(ticker)s" in read.args[0]
@@ -205,14 +173,51 @@ def test_progress_uses_full_key_defaults_and_latest_signature_after_timeout() ->
 
 
 @pytest.mark.parametrize("dataset", ["ALL", *raw.TABLES])
-def test_daily_marker_must_be_confirmed_even_when_insert_returned_success(dataset: str) -> None:
+def test_daily_marker_only_issues_synchronous_insert(dataset: str) -> None:
     client = Mock()
-    old = (*PROGRESS_VALUES[:2], dataset, *PROGRESS_VALUES[3:])
-    client.execute.side_effect = [1, [old]]
-    with pytest.raises(RuntimeError, match="进度回读不一致"):
-        raw.RawStorage(CONFIG, client).save_progress(
-            {**PROGRESS, "dataset": dataset, "status": "RUNNING"}
-        )
+    client.execute.return_value = 1
+    raw.RawStorage(CONFIG, client).save_progress({**PROGRESS, "dataset": dataset, "status": "RUNNING"})
+    client.execute.assert_called_once()
+    insert = client.execute.call_args
+    assert insert.args[0].startswith(f"INSERT INTO us_market.{raw._PROGRESS} (")
+    assert insert.kwargs["settings"] == {"async_insert": 0}
+
+
+def test_progress_proceeds_while_background_insert_is_blocked(monkeypatch) -> None:
+    main, writer = Mock(), Mock()
+    started, release = Event(), Event()
+    main.execute.return_value = 1
+
+    def block_insert(*args, **kwargs):
+        started.set()
+        assert release.wait(10)
+        return 2
+
+    writer.execute.side_effect = block_insert
+    monkeypatch.setattr(raw, "Client", Mock(side_effect=[main, writer]))
+    storage = raw.RawStorage(CONFIG)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        pending = pool.submit(storage.write_batch, "BAR", _frame("BAR"))
+        try:
+            assert started.wait(5)
+            pool.submit(storage.save_progress, PROGRESS).result(timeout=5)
+        finally:
+            release.set()
+        pending.result(timeout=5)
+    storage.close()
+    assert raw._PROGRESS in main.execute.call_args.args[0]
+    assert raw.TABLES["BAR"] in writer.execute.call_args.args[0]
+    main.disconnect.assert_called_once_with()
+    writer.disconnect.assert_called_once_with()
+
+
+def test_writer_closed_if_main_disconnect_fails(monkeypatch) -> None:
+    main, writer = Mock(), Mock()
+    main.disconnect.side_effect = OSError("disconnect")
+    monkeypatch.setattr(raw, "Client", Mock(side_effect=[main, writer]))
+    with pytest.raises(OSError, match="disconnect"):
+        raw.RawStorage(CONFIG).close()
+    writer.disconnect.assert_called_once_with()
 
 
 def test_one_query_returns_both_all_and_dataset_day_records_in_any_state() -> None:

@@ -1,8 +1,10 @@
 """End-to-end raw-mode tests. No network calls and no database clients."""
 
 from collections import defaultdict
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta
+from functools import partial
 from pathlib import Path
+from threading import Barrier, BrokenBarrierError
 from unittest.mock import Mock
 
 import polars as pl
@@ -138,6 +140,51 @@ def test_complete_day_skips_authentication_and_all_api_calls(tmp_path, monkeypat
     assert RawHarvester(store, factory).run(("XYZ",), DAY, DAY) == 0
     factory.assert_not_called()
     assert list(store.rows.values()) == old and not list(tmp_path.iterdir())
+
+
+def test_minute_datasets_overlap_within_one_request_limit(caplog):
+    store, api = MemoryStore(), client()
+    sdk = RawSDK(api)
+    datasets = frozenset(("QUOTE", "BAR", "GREEKS", "IV"))
+    together = Barrier(2, timeout=3)
+
+    def respond(frame, **kwargs):
+        try:
+            together.wait()
+        except BrokenBarrierError as exc:
+            raise ValueError("minute requests ran serially") from exc
+        return frame
+
+    for dataset in datasets:
+        method = getattr(api, HISTORY_METHODS[dataset])
+        method.side_effect = partial(respond, method.return_value)
+    caplog.set_level("INFO", logger="theta_harvest.raw_pipeline")
+    harvest = RawHarvester(store, lambda: sdk, datasets=datasets, workers=2)
+    assert harvest.run(("XYZ",), DAY, DAY) == 0
+    assert sdk.timings()["total"]["peak"] == 2
+    assert set(store.batches) == datasets
+    for dataset in datasets:
+        assert store.state(dataset)["status"] == "COMPLETE"
+        assert store.log.index((dataset, "write")) < store.log.index((dataset, "COMPLETE"))
+    assert "max_workers=2 api_peak=2 api_avg=" in caplog.text
+    assert "transform_ms" in caplog.text and "write_ms" in caplog.text
+    assert "capacity_wait_ms=" in caplog.text
+    assert harvest.run(("XYZ",), DAY, DAY) == 0
+    for dataset in datasets:
+        getattr(api, HISTORY_METHODS[dataset]).assert_called_once()
+
+
+def test_request_metrics_reset_for_next_day_on_the_same_client(caplog):
+    store, sdk = MemoryStore(), RawSDK(client())
+    harvest = RawHarvester(store, lambda: sdk, datasets=frozenset({"QUOTE"}), workers=8)
+    caplog.set_level("INFO", logger="theta_harvest.raw_pipeline")
+    saturday = DAY + timedelta(days=1)
+    assert harvest.run(("XYZ",), DAY, saturday) == 0
+    summaries = [m for m in caplog.messages if "peak_buffer_bytes=" in m]
+    assert len(summaries) == 2
+    assert "requests=5 " in summaries[0]
+    assert "requests=1 " in summaries[1] and "peak_buffer_bytes=0 " in summaries[1]
+    assert set(sdk.timings()) == {"total", "calendar_on_date"}
 
 
 def test_unknown_clock_preserves_events_and_only_rechecks_when_evidence_changes(monkeypatch):

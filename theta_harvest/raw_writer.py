@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections import deque
+from collections import Counter, deque
 from concurrent.futures import Future
 from dataclasses import dataclass, field
 import logging
@@ -50,7 +50,7 @@ class _Batch:
 
 
 class BatchWriter:
-    """One writer per run. A receipt resolves only after the database read-back."""
+    """One writer per day. A successful receipt means ClickHouse acknowledged the INSERT."""
 
     def __init__(self, storage: RawStorage, *, budget: int = MAX_BUFFER_BYTES,
                  batch_bytes: int = MAX_BATCH_BYTES, batch_rows: int = MAX_BATCH_ROWS,
@@ -66,6 +66,9 @@ class BatchWriter:
         self._used = 0
         self.peak_bytes = 0
         self.retries = 0
+        self.batch_counts: Counter[str] = Counter()
+        self.write_seconds: Counter[str] = Counter()
+        self.capacity_wait_seconds = 0.0
         self._closing = False
         self._thread = Thread(target=self._run, name="raw-clickhouse-writer")
 
@@ -100,9 +103,15 @@ class BatchWriter:
 
     def wait_for_capacity(self) -> None:
         with self._lock:
-            while self._used >= self.budget:
+            self._wait_for_space(1)
+
+    def _wait_for_space(self, size: int) -> None:
+        while self._used + size > self.budget:
+            if self._open:
                 self._seal()
-                self._lock.wait()
+            started = time.monotonic()
+            self._lock.wait()
+            self.capacity_wait_seconds += time.monotonic() - started
 
     def submit(self, dataset: str, frame: pl.DataFrame) -> list[Future[int]]:
         if frame.is_empty():
@@ -122,9 +131,7 @@ class BatchWriter:
                 part = frame.slice(offset, rows)
             size = part.estimated_size()
             with self._lock:
-                while self._used + size > self.budget:
-                    self._seal()
-                    self._lock.wait()
+                self._wait_for_space(size)
                 self._seal_expired()
                 batch = self._open.get(key)
                 if batch and (batch.rows + rows > self.batch_rows or
@@ -160,6 +167,7 @@ class BatchWriter:
 
     def _run(self) -> None:
         while (batch := self._next()) is not None:
+            started = time.monotonic()
             try:
                 frame = pl.concat(batch.parts, how="vertical", rechunk=False)
                 retries = retry_write(
@@ -174,6 +182,8 @@ class BatchWriter:
                 # Do not retain exception tracebacks referencing large dataframes.
                 batch.receipt.set_exception(RuntimeError(f"{type(exc).__name__}: {exc}"))
             finally:
+                self.batch_counts[batch.dataset] += 1
+                self.write_seconds[batch.dataset] += time.monotonic() - started
                 batch.parts.clear()
                 frame = None
                 with self._lock:

@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import Future
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
 import logging
@@ -37,6 +38,15 @@ def _shard_label(shard: Shard) -> str:
     return f"{shard.dataset}/{shard.symbol}{expiry}/{shard.key}"
 
 
+@contextmanager
+def _transform_time(stats: Counter) -> Iterator[None]:
+    started = monotonic()
+    try:
+        yield
+    finally:
+        stats["transform_ms"] += (monotonic() - started) * 1000
+
+
 @dataclass
 class Delivery:
     shard: Shard
@@ -49,7 +59,8 @@ class Delivery:
     stats: Counter[str] = field(default_factory=Counter)
 
     def add(self, writer: BatchWriter, frame: pl.DataFrame) -> None:
-        self.stats.update(quality_counts(frame))
+        with _transform_time(self.stats):
+            self.stats.update(quality_counts(frame))
         self.stats["valid_keys"] += frame.height
         self.stats["payload_bytes"] += frame.estimated_size()
         self.receipts.update(writer.submit(self.shard.dataset, frame))
@@ -178,7 +189,7 @@ class _Day:
         self.totals: Counter[str] = Counter()
         self.counts: Counter[str] = Counter()
         self.retries = 0
-        self.worker_requests = 0
+        self.progress_seconds = 0.0
         self.metrics: dict[str, Counter] = defaultdict(Counter)
         self.failed_lists: set[str] = set()
         self.series: set[tuple[str, date]] = set()
@@ -236,6 +247,13 @@ class _Day:
         self.counts["skipped"] += 1
         return True
 
+    def _save_progress(self, row: dict, label: str) -> int:
+        started = monotonic()
+        try:
+            return retry_write(lambda: self.storage.save_progress(row), label)
+        finally:
+            self.progress_seconds += monotonic() - started
+
     def _commit(self, delivery: Delivery) -> None:
         shard = delivery.shard
         if shard.dataset not in self.datasets:
@@ -260,7 +278,7 @@ class _Day:
         )
         # If progress is unavailable, stop dispatching. Never infer completion from row counts.
         try:
-            self.retries += retry_write(lambda: self.storage.save_progress(row), "分片进度")
+            self.retries += self._save_progress(row, "分片进度")
         except WriteExhausted:
             self._context(_shard_label(shard), "写入分片进度")
             raise
@@ -306,7 +324,8 @@ class _Day:
 
     def collect(self, markers: dict[str, dict]) -> bool:
         started = monotonic()
-        calls, retries = self.sdk.requests, self.sdk.retries
+        self.sdk.reset_timings()
+        retries = self.sdk.retries
         LOGGER.info("采集 ticker=%s symbol=%s day=%s datasets=%s model=%s sdk=%s",
                     self.ticker, self.symbol, self.day, sorted(self.datasets), MODEL_PARAMS,
                     next(iter(markers.values()))["sdk_version"])
@@ -346,18 +365,21 @@ class _Day:
                     self._history()
                     self._settle(flush=True)
 
+        api = self.sdk.timings()
+        total = api["total"]
+        elapsed = monotonic() - started
         gaps = list(dict.fromkeys(g for kind in markers for g in self.gaps[kind]))
         self.summary = dict(
             status=self._status(gaps), last_error=" | ".join(gaps)[:900],
             retry_count=min(self.retries + self.writer.retries + self.sdk.retries - retries, 65535),
-            elapsed_ms=int((monotonic() - started) * 1000),
+            elapsed_ms=int(elapsed * 1000),
         )
         for kind, marker in markers.items():
             marker.update(self.summary)
             marker.update(status=self._status(self.gaps[kind]), row_count=self.totals[kind],
                           last_error=" | ".join(dict.fromkeys(self.gaps[kind]))[:900])
             self._context(kind, "写入数据集整日进度")
-            retry_write(lambda: self.storage.save_progress(marker), "数据集整日进度")
+            self._save_progress(marker, "数据集整日进度")
             if self.run.summary is not None:
                 # A failed request leaves a resumable PARTIAL marker, but is a failure in this run.
                 status = "FAILED" if kind in self.failed_datasets else marker["status"]
@@ -366,14 +388,25 @@ class _Day:
                 self.run.summary.record(self.ticker, self.day, kind, status,
                                         rows=self.totals[kind] if status == "COMPLETE" else 0,
                                         reasons=self.gaps[kind])
+            method = api.get(HISTORY_METHODS[kind], {})
+            stats = self.metrics[kind]
+            stats.update(api_calls=method.get("calls", 0), api_peak=method.get("peak", 0),
+                         api_ms=round(method.get("seconds", 0) * 1000),
+                         write_batches=self.writer.batch_counts[kind],
+                         write_ms=round(self.writer.write_seconds[kind] * 1000))
+            stats["transform_ms"] = round(stats["transform_ms"])
             LOGGER.info("%s %s %s status=%s rows=%d %s %s", self.ticker, self.day, kind,
-                        marker["status"], marker["row_count"], dict(self.metrics[kind]), marker["last_error"])
+                        marker["status"], marker["row_count"], dict(stats), marker["last_error"])
         LOGGER.info("采集 %s %s status=%s OI报告日=%s rows=%s shards=%s gaps=%d "
-                    "requests=%d retries=%d ms=%d peak_buffer_bytes=%d", self.ticker,
+                    "requests=%d retries=%d ms=%d peak_buffer_bytes=%d "
+                    "max_workers=%d api_peak=%d api_avg=%.2f api_ms=%d "
+                    "capacity_wait_ms=%d progress_write_ms=%d", self.ticker,
                     self.day, self.summary["status"], session.report_date if session else None,
                     dict(self.totals), dict(self.counts), len(gaps),
-                    self.sdk.requests - calls + self.worker_requests, self.summary["retry_count"],
-                    self.summary["elapsed_ms"], self.writer.peak_bytes)
+                    total["calls"], self.summary["retry_count"], self.summary["elapsed_ms"],
+                    self.writer.peak_bytes, self.workers, total["peak"],
+                    total["seconds"] / elapsed if elapsed else 0, round(total["seconds"] * 1000),
+                    round(self.writer.capacity_wait_seconds * 1000), round(self.progress_seconds * 1000))
         return not gaps
 
     def _remember(self, frame: pl.DataFrame, kind: str) -> None:
@@ -402,8 +435,10 @@ class _Day:
             ticket = Delivery(shard)
             retries = self.sdk.retries
             try:
-                frame = normalize("ACTIVITY", self.sdk.contracts(self.symbol, self.day, kind),
-                                  ticker=self.ticker, data_date=self.day, request_type=kind)
+                data = self.sdk.contracts(self.symbol, self.day, kind)
+                with _transform_time(ticket.stats):
+                    frame = normalize("ACTIVITY", data, ticker=self.ticker, data_date=self.day,
+                                      request_type=kind)
                 ticket.retries = self.sdk.retries - retries
                 ticket.stats["source_rows"] = frame.height
                 if not frame.height:
@@ -420,9 +455,9 @@ class _Day:
         if not empty and self.datasets <= {"ACTIVITY", "OI"}:
             return
 
-        def check(pair: tuple[str, date]) -> tuple[list[str], dict[str, Exception], int, int]:
+        def check(pair: tuple[str, date]) -> tuple[list[str], dict[str, Exception], int]:
             symbol, expiration = pair
-            requests, retries = self.sdk.requests, self.sdk.retries
+            retries = self.sdk.retries
             found, errors = [], {}
             for kind in kinds:
                 try:
@@ -432,7 +467,7 @@ class _Day:
                     raise
                 except Exception as exc:
                     errors[kind] = exc
-            return found, errors, self.sdk.requests - requests, self.sdk.retries - retries
+            return found, errors, self.sdk.retries - retries
 
         symbols = {self.symbol} | {s for s, _ in self.series}
         candidates = self.series.copy()
@@ -444,11 +479,10 @@ class _Day:
             except Exception as exc:
                 self.failed_lists.update(kinds)
                 self._gap(self._note(exc, f"{symbol} option_list_expirations"), self.datasets - {"OI"}, failed=True)
-        for pair, (found, errors, requests, retries) in bounded_parallel_map(
+        for pair, (found, errors, retries) in bounded_parallel_map(
             sorted(candidates), check, max_workers=self.workers
         ):
             if self.workers > 1:
-                self.worker_requests += requests
                 self.retries += retries
             for kind, error in errors.items():
                 self.failed_lists.add(kind)
@@ -466,8 +500,9 @@ class _Day:
                         and self._old(shard)["status"] == "NO_DATA"):
                     try:
                         data = self.sdk.contracts(self.symbol, self.day, shard.right)
-                        frame = normalize("ACTIVITY", data, ticker=self.ticker, data_date=self.day,
-                                          request_type=shard.right)
+                        with _transform_time(ticket.stats):
+                            frame = normalize("ACTIVITY", data, ticker=self.ticker, data_date=self.day,
+                                              request_type=shard.right)
                         self._remember(frame, shard.right)
                         if "ACTIVITY" in self.datasets:
                             ticket.add(self.writer, frame)
@@ -506,7 +541,8 @@ class _Day:
                 if not strikes:
                     raise
                 return pl.concat([request(exp, right, str(k)) for k in strikes])
-            return normalize("OI", data, ticker=self.ticker, data_date=report, position_date=self.day)
+            with _transform_time(self.metrics["OI"]):
+                return normalize("OI", data, ticker=self.ticker, data_date=report, position_date=self.day)
 
         return request(expiration, "both")
 
@@ -588,7 +624,7 @@ class _Day:
             if pair not in received and (self._old(shard) or {}).get("status") in CONFIRMED:
                 continue
             row = self._row(shard)
-            retry_write(lambda: self.storage.save_progress({**row, "status": "RUNNING"}), "OI 发现")
+            self.retries += self._save_progress({**row, "status": "RUNNING"}, "OI 发现")
 
         waiting = False
         for pair in sorted(self.series):
@@ -671,7 +707,8 @@ class _Day:
             strike=shard.strike, start=OPEN, end=self.session.close,
         )
         ticket.stats["source_rows"] = frame.height
-        frame = normalize(shard.dataset, frame, ticker=self.ticker, data_date=self.day)
+        with _transform_time(ticket.stats):
+            frame = normalize(shard.dataset, frame, ticker=self.ticker, data_date=self.day)
         self._verify_scope(frame, ticket, self.day)
         seen = set()
         if frame.height:
@@ -701,10 +738,11 @@ class _Day:
             )
             ticket.stats["point_cuts"] += 1
             ticket.stats["source_rows"] += points.height
-            frame = event_snapshot(
-                points, ticker=self.ticker, data_date=self.day, cut=cut,
-                clock_source=source, clock_evidence=evidence,
-            )
+            with _transform_time(ticket.stats):
+                frame = event_snapshot(
+                    points, ticker=self.ticker, data_date=self.day, cut=cut,
+                    clock_source=source, clock_evidence=evidence,
+                )
             self._verify_scope(frame, ticket, self.day)
             missing = len(expected - set(frame.select("strike", "right").iter_rows()))
             ticket.stats["missing_at_cut"] += missing
@@ -760,28 +798,28 @@ class _Day:
             yield shard
 
     def _history(self) -> None:
-        def work(shard: Shard) -> tuple[Delivery | Exception, int, int]:
-            requests, retries = self.sdk.requests, self.sdk.retries
+        def work(shard: Shard) -> tuple[Delivery | Exception, int]:
+            retries = self.sdk.retries
             try:
                 result = self._event(shard) if shard.dataset == "EVENT" else self._fetch(shard)
             except Exception as exc:
                 result = exc.with_traceback(None)
-            return result, self.sdk.requests - requests, self.sdk.retries - retries
+            return result, self.sdk.retries - retries
 
-        for dataset in (*MINUTES, "EVENT"):
-            if dataset not in self.datasets:
+        # Interleave minute jobs by expiry in one bounded pool. EVENT retains its own serial phase.
+        for group, workers in ((MINUTES, self.workers), (("EVENT",), 1)):
+            selected = [kind for kind in group if kind in self.datasets]
+            if not selected:
                 continue
-            self._context(dataset, HISTORY_METHODS[dataset])
-            workers = 1 if dataset == "EVENT" else self.workers
-            batch = [Shard(dataset, *p) for p in sorted(self.series)]
+            self._context(",".join(selected), "历史行情")
+            batch = [Shard(kind, *pair) for pair in sorted(self.series) for kind in selected]
             while batch:
                 split = []
                 jobs = self._leaves(batch)
-                for shard, (result, calls, retries) in bounded_parallel_map(
+                for shard, (result, retries) in bounded_parallel_map(
                     jobs, work, max_workers=workers
                 ):
                     if workers > 1:
-                        self.worker_requests += calls
                         self.retries += retries
                     if isinstance(result, ResponseTooLarge):
                         children = self._split(shard)
@@ -793,6 +831,6 @@ class _Day:
                     else:
                         result.retries = retries
                         self.pending.append(result)
-                    self._settle(flush=dataset == "EVENT")
+                    self._settle(flush=shard.dataset == "EVENT")
                 self._settle(flush=True)
                 batch = split

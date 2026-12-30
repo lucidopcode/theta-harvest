@@ -26,8 +26,9 @@ def storage():
 @pytest.fixture
 def delays(monkeypatch):
     waits = []
+    start = raw_writer.time.monotonic()
     monkeypatch.setattr(raw_writer, "time", SimpleNamespace(
-        monotonic=raw_writer.time.monotonic, sleep=waits.append,
+        monotonic=lambda: start + sum(waits), sleep=waits.append,
     ))
     return waits
 
@@ -59,6 +60,8 @@ def test_shards_share_receipt_only_within_one_table_and_month(storage):
     assert [(c.args[0], c.args[1]["seq"].to_list()) for c in storage.write_batch.call_args_list] == [
         ("QUOTE", [0, 1, 2]), ("IV", [3]), ("QUOTE", [4]),
     ]
+    assert writer.batch_counts == {"QUOTE": 2, "IV": 1}
+    assert writer.capacity_wait_seconds == 0
 
 
 @pytest.mark.parametrize(("row_limit", "byte_limit_rows", "budget_rows", "expected"), [
@@ -90,6 +93,18 @@ def test_pressure_seals_partial_batch_before_accepting_another_table(storage):
         assert not next_batch.done()
     assert next_batch.result(timeout=3) == 0
     assert writer.peak_bytes == 2 * ROW_BYTES
+
+
+def test_capacity_wait_includes_before_fetch_and_during_submit(storage, delays):
+    storage.write_batch.side_effect = lambda *_: raw_writer.time.sleep(1)
+    with BatchWriter(storage, budget=ROW_BYTES) as writer:
+        # Keep the writer from draining a full buffer until each caller waits.
+        with writer._lock:
+            writer.submit("IV", _rows(1))
+            writer.wait_for_capacity()
+            writer.submit("BAR", _rows(2))
+    assert writer.capacity_wait_seconds == pytest.approx(2)
+    assert writer.write_seconds == pytest.approx({"IV": 1, "BAR": 2})
 
 
 def test_unfilled_batch_is_written_on_timer_without_explicit_flush(storage):
@@ -128,7 +143,7 @@ def test_slow_write_does_not_let_new_rows_join_expired_batch(storage, monkeypatc
     ]
 
 
-def test_inflight_batch_keeps_budget_until_verification_finishes(storage):
+def test_inflight_batch_keeps_budget_until_insert_acknowledged(storage):
     entered, release = Event(), Event()
 
     def verify(dataset, frame):
@@ -164,6 +179,8 @@ def test_middle_batch_retries_same_frame_without_replaying_neighbors(storage, de
     assert writes[1] is writes[2] is writes[3]
     assert [f["seq"].to_list() for f in writes] == [[0, 1], [2, 3], [2, 3], [2, 3], [4, 5]]
     assert delays == [1, 2]
+    assert writer.batch_counts == {"EVENT": 3}
+    assert writer.write_seconds["EVENT"] == pytest.approx(3)
     assert writer._used == 0
 
 
@@ -179,4 +196,6 @@ def test_exhausted_retries_fail_all_shared_receipts_and_release_budget(storage, 
         assert following.result(timeout=3) == 0
     assert storage.write_batch.call_count == 6
     assert delays == [1, 2, 4, 8]
+    assert writer.batch_counts == {"GREEKS": 1, "BAR": 1}
+    assert writer.write_seconds == pytest.approx({"GREEKS": 15, "BAR": 0})
     assert writer.peak_bytes == writer.budget and writer._used == 0

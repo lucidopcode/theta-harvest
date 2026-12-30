@@ -87,14 +87,19 @@ CSV 和 ClickHouse 宽表模式通过 `option_list_expirations()` 获取全部�
 - EVENT 只调用 `option_at_time_quote`，按到期日和截点查询美东截点前 1 毫秒的报价。正常交易日每个未拆分的到期日发出 8 次单点请求，提前收盘时跳过收盘后的截点。合约发现、重试及超限拆分另计。单点失败只重试该单点，不请求逐笔行情。
 - 每个截点独立使用接口返回的报价和原始时间。缺少预期合约时记 `NO_PRIOR_QUOTE`，不沿用其他截点的报价。无法判定同毫秒内是否还有其他报价。时钟来源尚未确认时保留数据并标记 `PARTIAL / CLOCK_UNKNOWN`。
 - 兼容已含 `tie_candidates` 的 EVENT 表，单点结果写空数组。更早的表若缺少该列，手动执行 `docs/us-options-collection/clickhouse_raw_add_event_candidates.sql`。本次切换更新 EVENT 和 ALL 的进度签名，其他六项仍复用有效进度。重跑后同键旧候选会被新报价替换，本次未返回的旧键不会自动删除。
-- 不落盘暂存。写入缓冲总额为 1,024 MiB，包括排队、写入、核验和重试中的批次。SDK 响应、转换和驱动另占内存。每批最多 250,000 行或 128 MiB，最长组批 5 秒。批次按业务键回读 `FINAL` 核对后再提交进度。写入最多尝试 5 次，进程内复用原批次。
+- 不落盘暂存。写入缓冲总额为 1,024 MiB，包括排队、写入和重试中的批次。SDK 响应、转换和驱动另占内存。每批最多 250,000 行或 128 MiB，最长组批 5 秒。
+- 业务批次和进度使用独立的 ClickHouse 连接。保留写入前的列和业务键检查。同步 `INSERT` 成功且驱动返回行数符合预期即确认，业务表和进度表均不做写后回读。分片所有批次均成功后才能登记完成。断连或超时会重试原批次，最多尝试 5 次。若服务端已写入但回执丢失，重试可能留下同键物理重复，需即时去重时用 `FINAL`。
 - 全部完成返回 `0`。有未决缺口或采集失败返回 `1`，可查看进度表的 `status` 和 `last_error` 后重跑。不支持 `--force`。每个数据集用自己的 `DAY` 记录判断完成状态。所选各项均已完成且签名匹配时，跳过认证和所有 ThetaData 请求。先采 `quote` 再采 `quote iv`，只补 IV 和必要的发现信息。七项全选时另维护 `ALL / DAY` 汇总。未完成的日期会重新核对发现信息。待补 OI 日会重新获取通配报告并重写其中返回的系列，以保留迟到消息。其他数据集跳过已确认分片。EVENT 仅缺时钟依据且签名未变时复用已核验的报价，整日仍为 `PARTIAL`。存在缺失报价的分片会重新查询各适用截点。
 
 ### ThetaData 并发
 
 `max_concurrent_requests` 控制同一个已认证 ThetaClient session 内的最大并发请求数。VALUE、STANDARD、PRO 期权订阅的官方上限分别为 2、4、8；配置缺失时默认为 1，以保持旧配置的串行行为。
 
-七表直写模式按标的和交易日推进，分钟接口按到期日并发，EVENT 按到期日逐截点串行读取。CSV 和宽表模式下，每个 `expiration + data_date` 内的 OHLC、Quote、Greeks 仍依次请求，避免嵌套并发超过订阅上限。CSV 使用有界任务队列并发处理历史批次。ClickHouse 先统一发现日期，再严格按 `data_date` 顺序同步：当天不同 expiration 最多并发到配置上限，当天全部任务结束并成功写入数据和进度、删除当天 Arrow 临时分片后，才开始下一天。
+七表直写模式按标的和交易日推进。QUOTE、BAR、GREEKS、IV 按到期日交错排队，共享 `max_concurrent_requests` 个工作线程。只选部分数据集时，空闲线程可处理其他待采分片。EVENT 仍在分钟任务结束后按到期日逐截点串行读取。并发调整不改变请求签名，已有有效进度可继续使用。
+
+每个采集日的日志记录并发上限 `max_workers`、实际 SDK 调用峰值 `api_peak`、平均并发 `api_avg`（累计调用时间除以当日采集耗时）、写缓冲等待 `capacity_wait_ms` 和进度写入 `progress_write_ms`。各数据集还记录主接口调用次数、峰值与累计耗时 `api_calls/api_peak/api_ms`、数据转换及质量统计 `transform_ms`、写入批次和耗时 `write_batches/write_ms`。API 耗时按尝试累计，退避等待另计。写入耗时包含重试及退避。并发时各项耗时有重叠，总耗时看 `ms`。
+
+CSV 和宽表模式下，每个 `expiration + data_date` 内的 OHLC、Quote、Greeks 仍依次请求，避免嵌套并发超过订阅上限。CSV 使用有界任务队列并发处理历史批次。ClickHouse 宽表先统一发现日期，再严格按 `data_date` 顺序同步。当天不同 expiration 最多并发到配置上限，当天全部任务结束并成功写入数据和进度、删除当天 Arrow 临时分片后，才开始下一天。
 
 `grpc_request_deadline_seconds` 是每次 ThetaData gRPC stream 的总时限，默认 300 秒，有效范围为 30–3600 秒。超过时限后 gRPC 会取消当前 stream 并返回 `DEADLINE_EXCEEDED`，随后进入现有的最多 5 次重试，避免单个 worker 永久卡住。该值是整个 RPC 的总 deadline，不是空闲超时；如果正常的大响应确实需要更长时间，应适当调高。
 

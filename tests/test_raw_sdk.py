@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, time, timedelta
+from threading import Barrier
 from unittest.mock import MagicMock, Mock
 
 import grpc
@@ -162,6 +163,52 @@ def test_retry_exhaustion_notifies_once_and_counters_are_thread_local(monkeypatc
     assert delays == [1, 2, 4, 8]
     assert (sdk.requests, sdk.retries) == (0, 0)
     notifier.notify_error.assert_called_once()
+
+
+def test_timings_count_failed_attempts_but_exclude_backoff_and_rate_limit(monkeypatch):
+    now = 0.0
+
+    def advance(seconds):
+        nonlocal now
+        now += seconds
+
+    def quote(**params):
+        advance(0.5)
+        if sdk.requests == 1:
+            raise TimeoutError()
+        if sdk.requests == 2:
+            raise RPCError(grpc.StatusCode.RESOURCE_EXHAUSTED)
+        return pl.DataFrame()
+
+    monkeypatch.setattr("theta_harvest.raw_sdk.monotonic", lambda: now)
+    monkeypatch.setattr("theta_harvest.raw_sdk.sleep", advance)
+    sdk = RawSDK(Mock(option_history_quote=quote))
+    sdk.history("QUOTE", "NVDA", DAY, EXP)
+    assert now == 62.5
+    expected = {"calls": 3, "seconds": 1.5, "peak": 1}
+    assert sdk.timings() == {"total": expected, "option_history_quote": expected}
+    sdk.reset_timings()
+    assert sdk.timings() == {"total": {"calls": 0, "seconds": 0.0, "peak": 0}}
+    assert (sdk.requests, sdk.retries) == (3, 2)
+
+
+def test_timings_measure_overlapping_methods_across_threads():
+    barrier = Barrier(3, timeout=5)
+
+    def request(**params):
+        barrier.wait()
+        return pl.DataFrame()
+
+    sdk = RawSDK(Mock(option_history_quote=request, option_history_ohlc=request))
+    with ThreadPoolExecutor(3) as pool:
+        list(pool.map(lambda dataset: sdk.history(dataset, "NVDA", DAY, EXP), ("QUOTE", "BAR", "QUOTE")))
+    timings = sdk.timings()
+    quote, bar, total = timings["option_history_quote"], timings["option_history_ohlc"], timings["total"]
+    assert (quote["calls"], quote["peak"]) == (2, 2)
+    assert (bar["calls"], bar["peak"]) == (1, 1)
+    assert (total["calls"], total["peak"]) == (3, 3)
+    assert total["seconds"] == pytest.approx(quote["seconds"] + bar["seconds"])
+    assert (sdk.requests, sdk.retries) == (0, 0)
 
 
 @pytest.mark.parametrize("hint,expected", [("0", 60), ("91", 91)])
