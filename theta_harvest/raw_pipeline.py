@@ -716,14 +716,14 @@ class _Day:
             and (shard.strike == "*" or strike == float(shard.strike))
         }
 
-    def _coverage(self, ticket: Delivery, seen: set[tuple[float, str]]) -> None:
+    def _coverage(self, ticket: Delivery, seen: set[tuple[float, str]], *, empty: bool) -> None:
         shard = ticket.shard
         kind = "trade" if shard.dataset == "BAR" else "quote"
         missing = self._expected(shard) - seen
         if missing:
             code = "NO_PRIOR_QUOTE" if shard.dataset == "EVENT" else f"MISSING_{kind.upper()}_CONTRACTS"
             ticket.status, ticket.note = "PARTIAL", f"{code}={len(missing)}"
-        elif ticket.count == 0:
+        elif empty:
             # Empty alone is not proof: cross-check the separate date and activity lists.
             key = (shard.symbol, shard.expiration, kind)
             if (kind in self.failed_lists or self.day >= datetime.now(EASTERN).date()
@@ -732,17 +732,43 @@ class _Day:
             else:
                 ticket.status, ticket.note = "NO_DATA", "NO_MATCHING_ACTIVITY"
 
-    def _fetch(self, shard: Shard) -> Delivery:
+    def _fetch(self, shards: list[Shard]) -> list[Delivery]:
         self.writer.wait_for_capacity()
-        ticket = Delivery(shard)
+        first = shards[0]
+        combined = len(shards) > 1
+        started = monotonic()
         frame = self.sdk.history(
-            shard.dataset, shard.symbol, self.day, shard.expiration, right=shard.right,
-            strike=shard.strike, start=OPEN, end=self.session.close, interval=self.run.interval,
+            first.dataset, first.symbol, self.day, "*" if combined else first.expiration,
+            right=first.right, strike=first.strike, start=OPEN, end=self.session.close,
+            interval=self.run.interval,
         )
-        ticket.stats["source_rows"] = frame.height
-        with _transform_time(ticket.stats):
-            frame = normalize(shard.dataset, frame, ticker=self.ticker, data_date=self.day)
-        self._verify_scope(frame, ticket, self.day)
+        tickets = [Delivery(shard, started=started) for shard in shards]
+        # Attribute shared request metrics once, including rows removed by normalization.
+        stats = tickets[0].stats
+        stats["source_rows"] = frame.height
+        with _transform_time(stats):
+            frame = normalize(first.dataset, frame, ticker=self.ticker, data_date=self.day)
+            if combined:
+                if (frame["symbol"] != first.symbol).any():
+                    raise ValueError(f"全到期日响应代码与 {first.symbol} 不一致")
+                parts = frame.partition_by("expiration", as_dict=True)
+                if set(parts) - {(s.expiration,) for s in shards}:
+                    raise ValueError("全到期日响应包含合约清单以外的到期日")
+            else:
+                parts = {(first.expiration,): frame}
+        empty = frame.clear()
+        del frame
+        # Validate the entire response before submitting any of its partitions.
+        for ticket in tickets:
+            self._verify_scope(parts.get((ticket.shard.expiration,), empty), ticket, self.day)
+        for ticket in tickets:
+            part = parts.pop((ticket.shard.expiration,), empty)
+            self._history_coverage(ticket, part)
+            if part.height and (not combined or ticket.status in CONFIRMED):
+                ticket.add(self.writer, part)
+        return tickets
+
+    def _history_coverage(self, ticket: Delivery, frame: pl.DataFrame) -> None:
         seen = set()
         if frame.height:
             ts = pl.col("timestamp")
@@ -751,11 +777,9 @@ class _Day:
                 datetime.combine(self.day, self.session.close, EASTERN).astimezone(timezone.utc),
             ))
             if regular.height != frame.height:
-                LOGGER.warning("%s 时段外记录 %d 行，保留原始值", shard, frame.height - regular.height)
+                LOGGER.warning("%s 时段外记录 %d 行，保留原始值", ticket.shard, frame.height - regular.height)
             seen.update(regular.select("strike", "right").unique().iter_rows())
-            ticket.add(self.writer, frame)
-        self._coverage(ticket, seen)
-        return ticket
+        self._coverage(ticket, seen, empty=frame.is_empty())
 
     def _event(self, shard: Shard) -> Delivery:
         ticket = Delivery(shard)
@@ -783,7 +807,7 @@ class _Day:
                         self.ticker, shard, cut, frame.height, missing)
             ticket.add(self.writer, frame)
         if not ticket.count and not expected:
-            self._coverage(ticket, set())
+            self._coverage(ticket, set(), empty=True)
         issues = []
         if ticket.stats["missing_at_cut"]:
             issues.append(f"NO_PRIOR_QUOTE={ticket.stats['missing_at_cut']}")
@@ -831,11 +855,29 @@ class _Day:
                     continue
             yield shard
 
+    def _history_jobs(self, batch: list[Shard], combine: bool) -> Generator[list[Shard], None, None]:
+        if combine:
+            # Keep the original leaf plan for any dataset/root with saved progress.
+            previous = {(r["dataset"], r["source_symbol"]) for r in self.previous.values()
+                        if r["data_date"] == self.day}
+            groups = defaultdict(list)
+            singles = []
+            for shard in batch:
+                key = (progress_dataset(shard.dataset, self.run.interval), shard.symbol)
+                if shard.dataset in INTRADAY and key not in previous:
+                    groups[key].append(shard)
+                else:
+                    singles.append(shard)
+            yield from groups.values()
+            batch = singles
+        for shard in self._leaves(batch):
+            yield [shard]
+
     def _history(self) -> None:
-        def work(shard: Shard) -> tuple[Delivery | Exception, int]:
+        def work(shards: list[Shard]) -> tuple[list[Delivery] | Exception, int]:
             retries = self.sdk.retries
             try:
-                result = self._event(shard) if shard.dataset == "EVENT" else self._fetch(shard)
+                result = [self._event(shards[0])] if shards[0].dataset == "EVENT" else self._fetch(shards)
             except Exception as exc:
                 result = exc.with_traceback(None)
             return result, self.sdk.retries - retries
@@ -849,13 +891,16 @@ class _Day:
             -max(len(self.expected.get((*p, kind), ())) for kind in ("quote", "trade")), p
         ))
         batch = [Shard(kind, *pair) for pair in pairs for kind in selected]
+        combine = self.run.interval == "1h"
         # One extra task can transform a response while the next request starts.
         workers = self.workers + int(self.workers > 1)
         while batch:
             split = []
-            jobs = self._leaves(batch)
+            jobs = self._history_jobs(batch, combine)
+            combine = False
             denied = None
-            for shard, (result, retries) in bounded_parallel_map(jobs, work, max_workers=workers):
+            for shards, (result, retries) in bounded_parallel_map(jobs, work, max_workers=workers):
+                shard = shards[0]
                 if workers > 1:
                     self.retries += retries
                 if isinstance(result, AccessDenied):
@@ -866,15 +911,31 @@ class _Day:
                 if isinstance(result, ResponseTooLarge):
                     if denied:
                         continue
+                    if len(shards) > 1:
+                        LOGGER.warning("%s %s %s 全到期日响应超限，按 %d 个到期日重试",
+                                       shard.symbol, self.day, shard.dataset, len(shards))
+                        split.extend(shards)
+                        continue
                     children = self._split(shard)
                     if children:
                         split.extend(children)
                         continue
-                if isinstance(result, Exception):
+                if isinstance(result, Exception) and len(shards) > 1:
+                    note = self._note(result, f"{shard.symbol} {HISTORY_METHODS[shard.dataset]} expiration=*")
+                    for leaf in shards:
+                        self._commit(Delivery(leaf, status="FAILED", note=note, retries=retries))
+                elif isinstance(result, Exception):
                     self._failed(shard, result, retries)
                 else:
-                    result.retries = retries
-                    self.pending.append(result)
+                    for ticket in result:
+                        if len(shards) > 1 and ticket.status == "PARTIAL":
+                            self.metrics[ticket.shard.dataset].update(ticket.stats)
+                            LOGGER.warning("%s %s 全到期日响应不完整，单独补采 %s %s",
+                                           self.ticker, self.day, ticket.shard, ticket.note)
+                            split.append(ticket.shard)
+                            continue
+                        ticket.retries = retries
+                        self.pending.append(ticket)
                 self._settle()
             self._settle(flush=True)
             if denied:

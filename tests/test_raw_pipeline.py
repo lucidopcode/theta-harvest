@@ -316,6 +316,133 @@ def test_hourly_six_datasets_only_refresh_pending_oi():
     assert store.state("OI", "DAY")["status"] == "COMPLETE"
 
 
+@pytest.fixture
+def multi_expiry_api():
+    api = client()
+    expirations = [EXP + timedelta(weeks=i) for i in range(3)]
+    api.option_list_expirations.return_value = pl.DataFrame({"expiration": expirations})
+    for kind in ("ACTIVITY", "QUOTE", "BAR", "GREEKS", "IV"):
+        method = getattr(api, HISTORY_METHODS[kind])
+        method.return_value = pl.concat([
+            method.return_value.with_columns(expiration=pl.lit(str(exp))) for exp in expirations
+        ])
+    return api, expirations
+
+
+def test_hourly_history_groups_requests_but_keeps_expiry_progress(multi_expiry_api):
+    store = MemoryStore()
+    api, expirations = multi_expiry_api
+    datasets = ("QUOTE", "BAR", "GREEKS", "IV")
+    assert selected(store, api, *datasets, interval="1h") == 0
+    for kind in datasets:
+        history = getattr(api, HISTORY_METHODS[kind])
+        history.assert_called_once()
+        assert history.call_args.kwargs["expiration"] == "*"
+        assert history.call_args.kwargs["interval"] == "1h"
+        assert sorted(pl.concat(store.batches[kind])["expiration"]) == expirations
+        leaves = [r for r in store.rows.values()
+                  if r["dataset"] == kind + "_1H" and r["shard_key"] != "DAY"]
+        assert sorted(r["expiration"] for r in leaves) == expirations
+        assert {(r["shard_key"], r["status"], r["row_count"]) for r in leaves} == {("both", "COMPLETE", 1)}
+        assert store.state(kind + "_1H", "DAY")["row_count"] == len(expirations)
+    api.reset_mock()
+    assert selected(store, api, *datasets, interval="1h") == 0
+    assert not api.method_calls
+
+
+def test_hourly_retry_only_expiry_without_write_ack(multi_expiry_api, monkeypatch):
+    monkeypatch.setattr("theta_harvest.raw_writer.time.sleep", lambda seconds: None)
+    monkeypatch.setattr("theta_harvest.raw_pipeline.BatchWriter", partial(BatchWriter, batch_rows=1))
+    store = MemoryStore()
+    api, expirations = multi_expiry_api
+    write = store.write_batch
+
+    def fail_one(dataset, frame):
+        if frame["expiration"][0] == expirations[1]:
+            raise TimeoutError("missing acknowledgement")
+        write(dataset, frame)
+
+    store.write_batch = fail_one
+    assert selected(store, api, "QUOTE", interval="1h") == 1
+    leaves = {r["expiration"]: r["status"] for r in store.rows.values() if r["shard_key"] == "both"}
+    assert [leaves[exp] for exp in expirations] == ["COMPLETE", "FAILED", "COMPLETE"]
+    store.write_batch = write
+    history = api.option_history_quote
+    history.reset_mock()
+    history.return_value = history.return_value.slice(1, 1)
+    assert selected(store, api, "QUOTE", interval="1h") == 0
+    history.assert_called_once()
+    assert history.call_args.kwargs["expiration"] == expirations[1]
+    assert store.state("QUOTE_1H", "DAY")["row_count"] == 3
+
+
+def test_hourly_missing_contract_and_expiry_retry_only_incomplete_shards(multi_expiry_api):
+    store = MemoryStore()
+    api, expirations = multi_expiry_api
+    history = api.option_history_quote
+    for method in (api.option_list_contracts, history):
+        data = method.return_value
+        method.return_value = pl.concat([data, data.slice(1, 1).with_columns(strike=pl.lit(20.0))])
+    # The wildcard omits one strike of the second expiry and the entire third expiry.
+    quotes = history.return_value
+    history.side_effect = lambda expiration, **kw: quotes.head(2) if expiration == "*" else pl.DataFrame()
+    assert selected(store, api, "QUOTE", interval="1h") == 1
+    calls = [c.kwargs["expiration"] for c in history.call_args_list]
+    assert calls[0] == "*" and sorted(calls[1:]) == expirations[1:]
+    assert store.state("QUOTE_1H", "DAY")["status"] == "PARTIAL"
+    assert pl.concat(store.batches["QUOTE"])["expiration"].to_list() == [EXP]
+
+    history.reset_mock()
+    history.side_effect = lambda expiration, **kw: quotes.filter(pl.col("expiration") == str(expiration))
+    assert selected(store, api, "QUOTE", interval="1h") == 0
+    assert sorted(c.kwargs["expiration"] for c in history.call_args_list) == expirations[1:]
+    assert store.state("QUOTE_1H", "DAY")["row_count"] == pl.concat(store.batches["QUOTE"]).height == 4
+
+
+@pytest.mark.parametrize("column,value", [
+    ("symbol", "OTHER"), ("expiration", "2020-02-21"),
+    ("timestamp", datetime.combine(REPORT, time(9, 31), EASTERN)),
+])
+def test_hourly_out_of_scope_response_rejected_before_any_write(multi_expiry_api, column, value):
+    store = MemoryStore()
+    api, expirations = multi_expiry_api
+    history = api.option_history_quote
+    quotes = history.return_value
+    history.return_value = pl.concat([quotes.head(2), quotes.tail(1).with_columns(pl.lit(value).alias(column))])
+    assert selected(store, api, "QUOTE", interval="1h") == 1
+    history.assert_called_once()
+    assert "QUOTE" not in store.batches
+    assert store.state("QUOTE_1H", "DAY")["status"] == "PARTIAL"
+    assert sorted(r["expiration"] for r in store.rows.values() if r["status"] == "FAILED") == expirations
+
+
+@pytest.mark.parametrize("interval", ["1m", "1h"])
+def test_oversized_history_falls_back_to_expiries_then_resumes_split_leaf(multi_expiry_api, interval):
+    store = MemoryStore()
+    api, expirations = multi_expiry_api
+    history = api.option_history_ohlc
+
+    def split(expiration, right, **kw):
+        if expiration == "*" or (expiration == EXP and right == "both"):
+            raise ResponseTooLarge()
+        if right == "put":
+            raise ValueError("broken response")
+        return history.return_value.filter(pl.col("expiration") == str(expiration))
+
+    history.side_effect = split
+    assert selected(store, api, "BAR", interval=interval) == 1
+    calls = [(c.kwargs["expiration"], c.kwargs["right"]) for c in history.call_args_list]
+    if interval == "1h":
+        assert calls.pop(0) == ("*", "both")
+    assert sorted(calls) == sorted([(exp, "both") for exp in expirations] + [(EXP, "call"), (EXP, "put")])
+    history.reset_mock()
+    history.side_effect = None
+    history.return_value = pl.DataFrame()
+    assert selected(store, api, "BAR", interval=interval) == 0
+    history.assert_called_once()
+    assert history.call_args.kwargs["expiration"] == EXP and history.call_args.kwargs["right"] == "put"
+
+
 def test_mismatched_storage_interval_stops_before_api_or_write():
     store = raw_storage.RawStorage(Mock(), client=Mock(), interval="1m")
     with pytest.raises(ValueError, match="行情粒度"):
