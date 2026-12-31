@@ -18,14 +18,15 @@ DAY = date(2026, 6, 12)
 EXP = date(2026, 6, 24)
 
 
-def test_history_uses_real_sdk_serialization_with_offline_stub():
+@pytest.mark.parametrize("interval", ["1m", "1h"])
+def test_history_uses_real_sdk_serialization_with_offline_stub(interval):
     # Skip the authenticating initializer and intercept all RPCs at the stub.
     client = ThetaClient.__new__(ThetaClient)
     client.auth_token, client.email, client.dataframe_type = None, "", "polars"
     client.timeout, client.stub = 300, MagicMock()
     sdk = RawSDK(client)
     for dataset in ("QUOTE", "BAR", "GREEKS", "IV"):
-        sdk.history(dataset, "SPY", DAY, EXP, end=time(16, 15))
+        sdk.history(dataset, "SPY", DAY, EXP, end=time(16, 15), interval=interval)
     sdk.history("OI", "SPY", date(2026, 6, 15), "*")
     calls = client.stub.method_calls
     assert [name for name, _, _ in calls] == [
@@ -36,7 +37,7 @@ def test_history_uses_real_sdk_serialization_with_offline_stub():
     for _, args, kwargs in calls[:4]:
         p = args[0].params
         assert (p.date, p.interval, p.start_time, p.end_time) == (
-            "2026-06-12", "1m", "09:30:00.000", "16:15:00.000"
+            "2026-06-12", interval, "09:30:00.000", "16:15:00.000"
         )
         assert (p.contract_spec.strike, p.contract_spec.right) == ("*", "both")
         assert kwargs == {"timeout": 300}

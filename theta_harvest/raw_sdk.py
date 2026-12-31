@@ -301,6 +301,7 @@ class RawSDK:
     def history(
         self, dataset: str, symbol: str, day: date, expiration: date | str, *,
         right: str = "both", strike: str = "*", start: time = time(9, 30), end: time = time(16),
+        interval: str = "1m",
     ) -> pl.DataFrame:
         if dataset == "EVENT":
             raise ValueError("EVENT 必须通过 quote_at_time 指定截点")
@@ -308,7 +309,7 @@ class RawSDK:
         if dataset == "BAR" and start != time(9, 30):
             raise ValueError("BAR 必须从 09:30 开始请求，以保持 VWAP 口径")
         if dataset != "OI":
-            params.update(interval="1m", start_time=start, end_time=end)
+            params.update(interval=interval, start_time=start, end_time=end)
         if dataset in ("GREEKS", "IV"):
             params.update(MODEL_PARAMS)
         return self._call(HISTORY_METHODS[dataset], **params)

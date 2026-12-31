@@ -18,13 +18,13 @@ pytestmark = pytest.mark.skipif(not BASH, reason="需要 Bash 或 Git Bash")
 
 @pytest.mark.parametrize(("options", "exit_code", "upgrade"), [
     ([], 0, False),
-    (["--dataset", "all"], 0, True),
-    (["--storage", "clickhouse", "--dataset", "QUOTE"], 0, False),
-    (["--dataset", "quote", "--config", "custom config.toml"], 0, False),
-    (["--dataset", "bar", "greeks,iv", "--dataset", "oi", "--config=custom config.toml"], 0, False),
+    (["--dataset", "all", "--interval", "1m"], 0, True),
+    (["--storage", "clickhouse", "--interval=1h", "--dataset=QUOTE"], 0, False),
+    (["--dataset", "quote", "--interval", "1h", "--config", "custom config.toml"], 0, False),
+    (["--dataset", "bar", "greeks,iv", "--dataset", "oi", "--interval=1m", "--config=custom config.toml"], 0, False),
     (["--storage", "clickhouse"], 0, False),
     (["--storage", "csv", "--force"], 0, False),
-    (["--dataset", "quote", "--force"], 2, False),
+    (["--dataset", "quote", "--interval", "1m", "--force"], 2, False),
 ])
 def test_service_start(tmp_path, options, exit_code, upgrade):
     scripts = tmp_path / "scripts"
@@ -76,3 +76,25 @@ esac
         assert "collector output" in result.stderr
     else:
         assert "completed successfully" in result.stdout
+
+
+@pytest.mark.parametrize("options", [
+    ["--dataset", "activity", "oi"],
+    ["--dataset=all"],
+    ["--dataset", "bar", "--interval"],
+    ["--dataset", "iv", "--interval=5m"],
+    ["--interval", "1h"],
+])
+def test_service_rejects_invalid_interval_before_runtime(tmp_path, options):
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    shutil.copy(Path(__file__).parents[1] / "scripts/theta-harvest.sh", scripts)
+    result = subprocess.run(
+        [BASH, "-c", 'export PATH="/usr/bin:$PATH"; exec bash scripts/theta-harvest.sh "$@"',
+         "test", "start", "2026-09-15", "2026-09-16", *options],
+        cwd=tmp_path, capture_output=True, text=True, encoding="utf-8", timeout=20,
+    )
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert "--interval" in result.stderr
+    assert not (tmp_path / ".venv").exists()
+    assert not (tmp_path / "run/theta-harvest.pid").exists()

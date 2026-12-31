@@ -57,39 +57,42 @@ CSV 和 ClickHouse 宽表模式通过 `option_list_expirations()` 获取全部�
 
 ### 按数据集采集
 
-使用 `--dataset` 选择数据，默认直写 ClickHouse，也可以显式指定 `--storage clickhouse`。数据集名称不区分大小写，可用空格、逗号分隔或重复传参。`all` 单独使用。原 CSV 模式和 `--force` 不支持按数据集采集。
+使用 `--dataset` 时必须同时指定 `--interval 1m` 或 `--interval 1h`，包括只选日表或 EVENT 的任务。漏传或值无效时返回退出码 2。原有分钟采集命令需补上 `--interval 1m`。不带 `--dataset` 的旧期权链入口不接受 `--interval`。
+
+分表模式直写 ClickHouse，可显式指定 `--storage clickhouse`。数据集名称不区分大小写，可用空格、逗号分隔或重复传参。`all` 单独使用，包含 EVENT。分表模式不支持 CSV 和 `--force`。
 
 ```powershell
 # 只采分钟盘口
-.\venv\Scripts\python.exe main.py --dataset quote --start-date 2026-09-15 --end-date 2026-09-15
+.\venv\Scripts\python.exe main.py --dataset quote --interval 1m --start-date 2026-09-15 --end-date 2026-09-15
 
-# 只采成交、Greeks 和独立 IV
-.\venv\Scripts\python.exe main.py --dataset bar greeks iv --start-date 2026-09-15 --end-date 2026-09-15
+# 四项小时行情与两项日级数据，不含 EVENT
+.\venv\Scripts\python.exe main.py --dataset activity quote bar greeks iv oi --interval 1h --start-date 2026-09-15 --end-date 2026-09-15
 
 # 全部七项
-.\venv\Scripts\python.exe main.py --dataset all --start-date 2026-09-15 --end-date 2026-09-15
+.\venv\Scripts\python.exe main.py --dataset all --interval 1m --start-date 2026-09-15 --end-date 2026-09-15
 ```
 
 | `--dataset` | 采集内容 | `us_market` 目标表 |
 |---|---|---|
 | `activity` | 报价和成交合约清单 | `td_option_activity_1d` |
-| `quote` | 分钟盘口 | `td_option_quote_1m` |
-| `bar` 或 `ohlc` | 分钟成交 | `td_option_ohlc_1m` |
-| `greeks` | 全量 Greeks | `td_option_greeks_1m` |
-| `iv` | 独立隐含波动率 | `td_option_iv_1m` |
+| `quote` | 盘口快照 | `td_option_quote_1m` 或 `td_option_quote_1h` |
+| `bar` 或 `ohlc` | 成交 K 线 | `td_option_ohlc_1m` 或 `td_option_ohlc_1h` |
+| `greeks` | 全量 Greeks | `td_option_greeks_1m` 或 `td_option_greeks_1h` |
+| `iv` | 独立隐含波动率 | `td_option_iv_1m` 或 `td_option_iv_1h` |
 | `oi` | 未平仓量 | `td_option_oi_1d` |
 | `event` | 指定截点前的最后报价 | `td_option_quote_event` |
 
-沿用 `config.toml` 的 `symbols`、`api_key`、并发、超时和 Lark 配置。`[clickhouse]` 只需提供 `host`、`port`、`user`、`password`。只校验所选业务表和 `td_option_sync_progress`，不建表、不改表。采集分钟数据和 EVENT 时会按需查询交易日历、合约清单、到期日和可用日期。未选 `activity` 时，发现合约所用的清单仅保留在内存中。请确保同一标的和日期只有一个采集进程在写入。
+沿用 `config.toml` 的 `symbols`、`api_key`、并发、超时和 Lark 配置。`[clickhouse]` 只需提供 `host`、`port`、`user`、`password`。只校验所选业务表和 `td_option_sync_progress`，不建表、不改表。采集行情和 EVENT 时会按需查询交易日历、合约清单、到期日和可用日期。未选 `activity` 时，发现合约所用的清单仅保留在内存中。请确保同一标的和日期只有一个采集进程在写入。
 
-- 分别采集报价及成交合约清单、分钟盘口、分钟成交、全量 Greeks、独立 IV、OI 和截点前的最后报价。按美东交易日请求，时间戳统一存为 UTC 毫秒。原接口未提供 PIT 时间时写 `0 / UNKNOWN`。每次实际插入均由 ClickHouse 生成新的 `updated_at`。
+- QUOTE、BAR、GREEKS、IV 直接按指定粒度请求 ThetaData。ACTIVITY 和 OI 共用日表，EVENT 使用固定截点。按美东交易日请求，时间戳统一存为 UTC 毫秒。原接口未提供 PIT 时间时写 `0 / UNKNOWN`。每次实际插入均由 ClickHouse 生成新的 `updated_at`。
+- 小时行情的整日和分片进度使用 `QUOTE_1H`、`BAR_1H`、`GREEKS_1H`、`IV_1H`。分钟行情及共享数据集沿用原标识和签名。两次任务均选择 `activity` 和 `oi` 时，切换粒度会复用有效日级进度和已保存的合约清单。
 - OI 按下一交易日的报告查询，可能超出命令的结束日。有效分片独立完成。报告日前到期的系列在通配报告有数据且定向补查仍为空时记为 `NO_DATA`。报告未到、报告日当天缺少独立清单或仍缺未到期系列时，整日保留 `PENDING_OI`，用原持仓日重跑会继续查询迟到报告。仅在标的曾换代码时需要额外指定 `[[dataset.symbol_history]]`，其中 `ticker` 为任务标的，`symbol` 为历史代码，`start` 和 `end` 为有效期的起止日期。
 - EVENT 只调用 `option_at_time_quote`，按到期日和截点查询美东截点前 1 毫秒的报价。正常交易日每个未拆分的到期日发出 8 次单点请求，提前收盘时跳过收盘后的截点。合约发现、重试及超限拆分另计。单点失败只重试该单点，不请求逐笔行情。
 - 每个截点独立使用接口返回的报价和原始时间。缺少预期合约时记 `NO_PRIOR_QUOTE`，不沿用其他截点的报价。无法判定同毫秒内是否还有其他报价。时钟来源尚未确认时保留数据并标记 `PARTIAL / CLOCK_UNKNOWN`。
 - 兼容已含 `tie_candidates` 的 EVENT 表，单点结果写空数组。更早的表若缺少该列，手动执行 `docs/us-options-collection/clickhouse_raw_add_event_candidates.sql`。本次切换更新 EVENT 和 ALL 的进度签名，其他六项仍复用有效进度。重跑后同键旧候选会被新报价替换，本次未返回的旧键不会自动删除。
 - 不落盘暂存。写入缓冲总额为 1,024 MiB，包括排队、写入和重试中的批次。SDK 响应、转换和驱动另占内存。每批最多 250,000 行或 128 MiB，最长组批 5 秒。
 - 业务批次和进度使用独立的 ClickHouse 连接。保留写入前的列和业务键检查。同步 `INSERT` 成功且驱动返回行数符合预期即确认，业务表和进度表均不做写后回读。分片所有批次均成功后才能登记完成。断连或超时会重试原批次，最多尝试 5 次。若服务端已写入但回执丢失，重试可能留下同键物理重复，需即时去重时用 `FINAL`。
-- 全部完成返回 `0`。有未决缺口或采集失败返回 `1`，可查看进度表的 `status` 和 `last_error` 后重跑。不支持 `--force`。每个数据集用自己的 `DAY` 记录判断完成状态。所选各项均已完成且签名匹配时，跳过认证和所有 ThetaData 请求。先采 `quote` 再采 `quote iv`，只补 IV 和必要的发现信息。七项全选时另维护 `ALL / DAY` 汇总。未完成的日期会重新核对发现信息。待补 OI 日会重新获取通配报告并重写其中返回的系列，以保留迟到消息。其他数据集跳过已确认分片。EVENT 仅缺时钟依据且签名未变时复用已核验的报价，整日仍为 `PARTIAL`。存在缺失报价的分片会重新查询各适用截点。
+- 全部完成返回 `0`。有未决缺口或采集失败返回 `1`，可查看进度表的 `status` 和 `last_error` 后重跑。不支持 `--force`。每个数据集用自己的 `DAY` 记录判断完成状态。所选各项均已完成且签名匹配时，跳过认证和所有 ThetaData 请求。先采 `quote` 再采 `quote iv`，只补 IV 和必要的发现信息。七项全选时，分钟和小时任务分别维护 `ALL / DAY` 和 `ALL_1H / DAY` 汇总。未完成的日期会重新核对发现信息。待补 OI 日会重新获取通配报告并重写其中返回的系列，以保留迟到消息。其他数据集跳过已确认分片。EVENT 仅缺时钟依据且签名未变时复用已核验的报价，整日仍为 `PARTIAL`。存在缺失报价的分片会重新查询各适用截点。
 
 ### ThetaData 并发
 
@@ -114,9 +117,9 @@ CSV 和宽表模式下，每个 `expiration + data_date` 内的 OHLC、Quote、G
 ```bash
 chmod +x scripts/theta-harvest.sh
 
-./scripts/theta-harvest.sh start 2026-09-15 2026-09-15 --dataset quote
-./scripts/theta-harvest.sh start 2026-09-15 2026-09-15 --dataset bar greeks iv --config config.prod.toml
-./scripts/theta-harvest.sh start 2026-09-15 2026-09-15 --dataset all
+./scripts/theta-harvest.sh start 2026-09-15 2026-09-15 --dataset quote --interval 1m
+./scripts/theta-harvest.sh start 2026-09-15 2026-09-15 --dataset activity quote bar greeks iv oi --interval 1h
+./scripts/theta-harvest.sh start 2026-09-15 2026-09-15 --dataset all --interval 1m --config config.prod.toml
 
 ./scripts/theta-harvest.sh start 2026-09-15 2026-09-15
 ./scripts/theta-harvest.sh start 2026-09-15 2026-09-15 --storage csv --force

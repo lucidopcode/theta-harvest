@@ -16,9 +16,9 @@ import polars as pl
 from .notifier import LarkNotifier
 from .pipeline import bounded_parallel_map
 from .raw_frames import EASTERN, EVENT_CUTS, OPEN, event_snapshot, normalize, quality_counts
-from .raw_progress import DATASETS, MINUTES, PLACEHOLDER, RawSettings, Shard, identity, matches, progress_row
+from .raw_progress import DATASETS, PLACEHOLDER, RawSettings, Shard, identity, matches, progress_row
 from .raw_sdk import AccessDenied, HISTORY_METHODS, MODEL_PARAMS, RawSDK, ResponseTooLarge, Session
-from .raw_storage import RawStorage
+from .raw_storage import INTRADAY, RawStorage, progress_dataset
 from .raw_writer import MAX_ATTEMPTS, BatchWriter, WriteExhausted, retry_write
 from .run_summary import exception_reason
 
@@ -31,11 +31,6 @@ DEPENDS_ON = {
     "trade": frozenset(("ACTIVITY", "BAR")),
 }
 CONTRACT = ("symbol", "expiration", "strike", "right")
-
-
-def _shard_label(shard: Shard) -> str:
-    expiry = "" if shard.expiration == PLACEHOLDER else f"/{shard.expiration}"
-    return f"{shard.dataset}/{shard.symbol}{expiry}/{shard.key}"
 
 
 @contextmanager
@@ -71,12 +66,15 @@ class RawHarvester:
     def __init__(
         self, storage: RawStorage, sdk_factory: Callable[[], RawSDK], *,
         options: RawSettings = RawSettings(), notifier: LarkNotifier | None = None,
-        workers: int = 1, datasets: frozenset[str] = ALL_DATASETS,
+        workers: int = 1, datasets: frozenset[str] = ALL_DATASETS, interval: str = "1m",
     ) -> None:
         if not datasets or not datasets <= ALL_DATASETS:
             raise ValueError(f"无效的数据集 {datasets}")
         if not 1 <= workers <= 8:
             raise ValueError("max_concurrent_requests 必须是 1 到 8 之间的整数")
+        if interval not in ("1m", "1h") or getattr(storage, "interval", interval) != interval:
+            raise ValueError(f"行情粒度无效或与存储表不匹配: {interval}")
+        self.interval = interval
         self.datasets = datasets
         self.storage = storage
         self.factory = sdk_factory
@@ -92,7 +90,11 @@ class RawHarvester:
     def _skipped(self, ticker: str, day: date, datasets: Iterable[str]) -> None:
         if self.summary is not None:
             for kind in datasets:
-                self.summary.record(ticker, day, kind, "SKIPPED")
+                self.summary.record(ticker, day, progress_dataset(kind, self.interval), "SKIPPED")
+
+    def _day_row(self, ticker: str, day: date, kind: str) -> dict:
+        return progress_row(ticker, day, Shard(kind, ticker, right="DAY"), self.options,
+                            interval=self.interval)
 
     def _save_day(self, row: dict, status: str) -> None:
         self._context(row["ticker"], row["data_date"], row["dataset"], "写入整日进度", status)
@@ -109,7 +111,7 @@ class RawHarvester:
             for offset in range((end - start).days + 1):
                 day = start + timedelta(days=offset)
                 self._context(ticker, day, "检查已有进度")
-                full = progress_row(ticker, day, Shard("ALL", ticker), self.options)
+                full = self._day_row(ticker, day, "ALL")
                 previous = days.get(identity(full))
                 if matches(previous, full) and previous["status"] == "COMPLETE":
                     self._skipped(ticker, day, sorted(self.datasets))
@@ -121,7 +123,7 @@ class RawHarvester:
                 for kind in DATASETS:
                     if kind not in self.datasets:
                         continue
-                    row = progress_row(ticker, day, Shard(kind, ticker, right="DAY"), self.options)
+                    row = self._day_row(ticker, day, kind)
                     old = days.get(identity(row))
                     if matches(old, row) and old["status"] == "COMPLETE":
                         finished[kind] = old
@@ -136,9 +138,7 @@ class RawHarvester:
                                 and old["shard_key"] in DEPENDS_ON):
                             for kind in DEPENDS_ON[old["shard_key"]].intersection(finished):
                                 finished.pop(kind)
-                                pending[kind] = progress_row(
-                                    ticker, day, Shard(kind, ticker, right="DAY"), self.options
-                                )
+                                pending[kind] = self._day_row(ticker, day, kind)
 
                 self._skipped(ticker, day, finished)
                 if not pending:
@@ -153,6 +153,13 @@ class RawHarvester:
                     self._save_day(full, "RUNNING")
                 elif previous and previous["status"] == "COMPLETE":
                     self._save_day({**full, "last_error": "DATASET_CHANGED"}, "PARTIAL")
+                # Both aggregate markers include the same ACTIVITY, OI and EVENT data.
+                if pending.keys() & {"ACTIVITY", "OI", "EVENT"}:
+                    other = progress_row(ticker, day, Shard("ALL", ticker), self.options,
+                                         interval="1m" if self.interval == "1h" else "1h")
+                    shared = days.get(identity(other))
+                    if shared and shared["status"] == "COMPLETE":
+                        self._save_day({**other, "last_error": "DATASET_CHANGED"}, "PARTIAL")
                 for row in pending.values():
                     self._save_day(row, "RUNNING")
                 self._context(ticker, day, sorted(pending), "初始化采集")
@@ -202,6 +209,11 @@ class _Day:
     def _context(self, *parts: object) -> None:
         self.run._context(self.ticker, self.day, *parts)
 
+    def _label(self, shard: Shard) -> str:
+        expiry = "" if shard.expiration == PLACEHOLDER else f"/{shard.expiration}"
+        name = progress_dataset(shard.dataset, self.run.interval)
+        return f"{name}/{shard.symbol}{expiry}/{shard.key}"
+
     def _gap(self, note: str, affected: Iterable[str] | None = None, *, failed: bool = False) -> None:
         for kind in self.datasets if affected is None else self.datasets.intersection(affected):
             self.gaps[kind].append(note)
@@ -209,7 +221,7 @@ class _Day:
                 self.failed_datasets.add(kind)
 
     def _note(self, exc: Exception, operation: str, shard: Shard | None = None) -> str:
-        context = f"{_shard_label(shard)} {operation}" if shard else operation
+        context = f"{self._label(shard)} {operation}" if shard else operation
         message = exception_reason(exc)
         if self.notifier:
             for secret in (*self.notifier.secrets, self.notifier.webhook_url):
@@ -221,9 +233,9 @@ class _Day:
 
     def _row(self, shard: Shard) -> dict:
         return progress_row(
-            self.ticker, self.day, shard, self.options,
+            self.ticker, self.day, shard, self.options, interval=self.run.interval,
             close=self.session.close, report=self.session.report_date,
-            expected=self._expected(shard) if shard.dataset in (*MINUTES, "EVENT") else None,
+            expected=self._expected(shard) if shard.dataset in (*INTRADAY, "EVENT") else None,
         )
 
     def _old(self, shard: Shard) -> dict | None:
@@ -235,7 +247,7 @@ class _Day:
         old = self._old(shard)
         if not old:
             return False
-        if old["status"] == "NO_DATA" and shard.dataset in (*MINUTES, "EVENT"):
+        if old["status"] == "NO_DATA" and shard.dataset in (*INTRADAY, "EVENT"):
             kind = "trade" if shard.dataset == "BAR" else "quote"
             listed = (shard.symbol, shard.expiration, kind) in self.available
             if self._expected(shard) or (listed and shard.right == "both"):
@@ -245,7 +257,7 @@ class _Day:
             if not (shard.dataset == "EVENT" and old["status"] == "PARTIAL"
                     and old["last_error"] == CLOCK_GAP):
                 return False
-            self._gap(f"{_shard_label(shard)} {CLOCK_GAP}", ("EVENT",))
+            self._gap(f"{self._label(shard)} {CLOCK_GAP}", ("EVENT",))
         self.totals[shard.dataset] += old["row_count"]
         self.counts["skipped"] += 1
         return True
@@ -262,7 +274,7 @@ class _Day:
         if shard.dataset not in self.datasets:
             # Discovery for a history dataset can use ACTIVITY in memory only.
             if delivery.status not in CONFIRMED:
-                self._gap(f"{_shard_label(shard)} {delivery.note}", DEPENDS_ON[shard.right],
+                self._gap(f"{self._label(shard)} {delivery.note}", DEPENDS_ON[shard.right],
                           failed=delivery.status == "FAILED")
             return
         row = self._row(shard)
@@ -283,7 +295,7 @@ class _Day:
         try:
             self.retries += self._save_progress(row, "分片进度")
         except WriteExhausted:
-            self._context(_shard_label(shard), "写入分片进度")
+            self._context(self._label(shard), "写入分片进度")
             raise
         self.previous[identity(row)] = row
         self.counts[delivery.status] += 1
@@ -293,7 +305,7 @@ class _Day:
             self.metrics[shard.dataset]["conflicting_shards"] += 1
         if delivery.status not in CONFIRMED:
             affected = DEPENDS_ON[shard.right] if shard.dataset == "ACTIVITY" else (shard.dataset,)
-            self._gap(f"{_shard_label(shard)} {delivery.note}", affected,
+            self._gap(f"{self._label(shard)} {delivery.note}", affected,
                       failed=delivery.status == "FAILED")
         if delivery.status != "FAILED":
             self.totals[shard.dataset] += delivery.count
@@ -314,7 +326,7 @@ class _Day:
 
     def _failed(self, shard: Shard, exc: Exception, retries: int = 0) -> None:
         if isinstance(exc, AccessDenied):
-            self._context(_shard_label(shard), HISTORY_METHODS[shard.dataset])
+            self._context(self._label(shard), HISTORY_METHODS[shard.dataset])
             raise exc
         note = self._note(exc, HISTORY_METHODS[shard.dataset], shard)
         self._commit(Delivery(shard, status="FAILED", note=note, retries=retries))
@@ -329,8 +341,8 @@ class _Day:
         started = monotonic()
         self.sdk.reset_timings()
         retries = self.sdk.retries
-        LOGGER.info("采集 ticker=%s symbol=%s day=%s datasets=%s model=%s sdk=%s",
-                    self.ticker, self.symbol, self.day, sorted(self.datasets), MODEL_PARAMS,
+        LOGGER.info("采集 ticker=%s symbol=%s day=%s interval=%s datasets=%s model=%s sdk=%s",
+                    self.ticker, self.symbol, self.day, self.run.interval, sorted(self.datasets), MODEL_PARAMS,
                     next(iter(markers.values()))["sdk_version"])
         self._context(sorted(self.datasets), "交易日历")
         try:
@@ -381,14 +393,14 @@ class _Day:
             marker.update(self.summary)
             marker.update(status=self._status(self.gaps[kind]), row_count=self.totals[kind],
                           last_error=" | ".join(dict.fromkeys(self.gaps[kind]))[:900])
-            self._context(kind, "写入数据集整日进度")
+            self._context(marker["dataset"], "写入数据集整日进度")
             self._save_progress(marker, "数据集整日进度")
             if self.run.summary is not None:
                 # A failed request leaves a resumable PARTIAL marker, but is a failure in this run.
                 status = "FAILED" if kind in self.failed_datasets else marker["status"]
                 if status == "COMPLETE" and not self.totals[kind]:
                     status = "NO_DATA"
-                self.run.summary.record(self.ticker, self.day, kind, status,
+                self.run.summary.record(self.ticker, self.day, marker["dataset"], status,
                                         rows=self.totals[kind] if status == "COMPLETE" else 0,
                                         reasons=self.gaps[kind])
             method = api.get(HISTORY_METHODS[kind], {})
@@ -398,7 +410,7 @@ class _Day:
                          write_batches=self.writer.batch_counts[kind],
                          write_ms=round(self.writer.write_seconds[kind] * 1000))
             stats["transform_ms"] = round(stats["transform_ms"])
-            LOGGER.info("%s %s %s status=%s rows=%d %s %s", self.ticker, self.day, kind,
+            LOGGER.info("%s %s %s status=%s rows=%d %s %s", self.ticker, self.day, marker["dataset"],
                         marker["status"], marker["row_count"], dict(stats), marker["last_error"])
         LOGGER.info("采集 %s %s status=%s OI报告日=%s rows=%s shards=%s gaps=%d "
                     "requests=%d retries=%d ms=%d peak_buffer_bytes=%d "
@@ -725,7 +737,7 @@ class _Day:
         ticket = Delivery(shard)
         frame = self.sdk.history(
             shard.dataset, shard.symbol, self.day, shard.expiration, right=shard.right,
-            strike=shard.strike, start=OPEN, end=self.session.close,
+            strike=shard.strike, start=OPEN, end=self.session.close, interval=self.run.interval,
         )
         ticket.stats["source_rows"] = frame.height
         with _transform_time(ticket.stats):
@@ -793,7 +805,7 @@ class _Day:
         except AccessDenied:
             raise
         except Exception as exc:
-            self._gap(self._note(exc, f"{_shard_label(shard)} option_list_strikes"), (shard.dataset,), failed=True)
+            self._gap(self._note(exc, f"{self._label(shard)} option_list_strikes"), (shard.dataset,), failed=True)
             return []
         strikes.update(k for k, _ in self._expected(shard))
         return [replace(shard, strike=str(k)) for k in sorted(strikes)]
@@ -806,8 +818,9 @@ class _Day:
             prefix = "session/" if shard.dataset == "EVENT" else ""
             child_keys = ((prefix + "call", prefix + "put") if shard.right == "both"
                           else (shard.key + "/",))
+            dataset = progress_dataset(shard.dataset, self.run.interval)
             if shard.strike == "*" and any(
-                r["data_date"] == self.day and r["dataset"] == shard.dataset
+                r["data_date"] == self.day and r["dataset"] == dataset
                 and r["source_symbol"] == shard.symbol and r["expiration"] == shard.expiration
                 and (shard.dataset != "EVENT" or r["api_method"] == HISTORY_METHODS["EVENT"])
                 and r["shard_key"].startswith(child_keys) for r in self.previous.values()
@@ -827,7 +840,7 @@ class _Day:
                 result = exc.with_traceback(None)
             return result, self.sdk.retries - retries
 
-        selected = [kind for kind in (*MINUTES, "EVENT") if kind in self.datasets]
+        selected = [kind for kind in (*INTRADAY, "EVENT") if kind in self.datasets]
         if not selected:
             return
         self._context(",".join(selected), "历史行情")

@@ -54,6 +54,11 @@ def build_parser() -> argparse.ArgumentParser:
              "可用空格或逗号分隔，也可重复传入。单独使用 all 采集全部数据集",
     )
     parser.add_argument(
+        "--interval",
+        choices=("1m", "1h"),
+        help="指定 --dataset 时必传，仅影响 QUOTE、BAR、GREEKS、IV 的行情粒度",
+    )
+    parser.add_argument(
         "--force",
         action="store_true",
         help="忽略并移除请求范围内的完成标记，完整重新抓取",
@@ -140,6 +145,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.start_date > args.end_date:
         print("错误: --start-date 不能晚于 --end-date", file=sys.stderr)
         return 2
+    if bool(args.dataset) != bool(args.interval):
+        print("错误: --dataset 和 --interval (1m 或 1h) 必须同时指定", file=sys.stderr)
+        return 2
     if args.dataset and args.storage == "csv":
         print("错误: --dataset 不能与 --storage csv 一起使用", file=sys.stderr)
         return 2
@@ -154,7 +162,13 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     started = monotonic()
-    summary = RunSummary(tuple(sorted(datasets))) if datasets else RunSummary()
+    if datasets:
+        from .raw_storage import progress_dataset
+
+        names = tuple(sorted(progress_dataset(d, args.interval) for d in datasets))
+        summary = RunSummary(names, interval=args.interval)
+    else:
+        summary = RunSummary()
     summary.context = "加载配置"
     notifier: LarkNotifier | None = None
     try:
@@ -263,7 +277,7 @@ def main(argv: list[str] | None = None) -> int:
                 raise ValueError("--dataset 要求 config.toml 提供 [clickhouse]")
             summary.context = "初始化数据集采集"
             options = RawSettings.parse(config.dataset)
-            raw_storage = RawStorage(config.clickhouse)
+            raw_storage = RawStorage(config.clickhouse, interval=args.interval)
             raw_client = None
 
             def create_sdk() -> RawSDK:
@@ -276,6 +290,7 @@ def main(argv: list[str] | None = None) -> int:
                     raw_storage,
                     create_sdk,
                     datasets=datasets,
+                    interval=args.interval,
                     options=options,
                     notifier=notifier,
                     workers=config.max_concurrent_requests,

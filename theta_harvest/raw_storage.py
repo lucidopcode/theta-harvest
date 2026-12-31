@@ -14,6 +14,7 @@ import polars as pl
 from .config import ClickHouseConfig
 
 
+INTRADAY = ("QUOTE", "BAR", "GREEKS", "IV")
 TABLES = {
     "ACTIVITY": "td_option_activity_1d",
     "QUOTE": "td_option_quote_1m",
@@ -96,6 +97,12 @@ _DEFAULTS = {
 }
 
 
+def progress_dataset(dataset: str, interval: str) -> str:
+    if interval == "1h" and (dataset in INTRADAY or dataset == "ALL"):
+        return f"{dataset}_1H"
+    return dataset
+
+
 def _names(columns: tuple[str, ...]) -> str:
     return ", ".join(f"`{name}`" for name in columns)
 
@@ -106,7 +113,16 @@ def _normalize(expression: str) -> str:
 
 
 class RawStorage:
-    def __init__(self, config: ClickHouseConfig, client: Any = None) -> None:
+    def __init__(
+        self, config: ClickHouseConfig, client: Any = None, *, interval: str = "1m"
+    ) -> None:
+        if interval not in ("1m", "1h"):
+            raise ValueError(f"不支持的行情粒度: {interval}")
+        self.interval = interval
+        self._tables = TABLES.copy()
+        if interval == "1h":
+            for name in INTRADAY:
+                self._tables[name] = TABLES[name].removesuffix("_1m") + "_1h"
         if client is None:
             options = dict(
                 host=config.host, port=config.port, user=config.user, password=config.password,
@@ -132,7 +148,7 @@ class RawStorage:
     def validate(self, datasets: frozenset[str] | None = None) -> None:
         """Check the installed schema without creating or changing anything."""
         selected = TABLES if datasets is None else datasets
-        tables = {name: TABLES[name] for name in selected}
+        tables = {name: self._tables[name] for name in selected}
         tables["PROGRESS"] = _PROGRESS
         params = {"tables": tuple(tables.values())}
         with self._lock:
@@ -201,7 +217,9 @@ class RawStorage:
                 " AND dataset IN %(datasets)s AND source_symbol = %(ticker)s "
                 "AND expiration = toDate('1970-01-01') AND shard_key = 'DAY'"
             )
-            params["datasets"] = ("ALL", *TABLES)
+            params["datasets"] = (
+                "ALL", *TABLES, *(progress_dataset(name, "1h") for name in ("ALL", *INTRADAY)),
+            )
         with self._lock:
             rows = self.client.execute(query, params)
         return [dict(zip(columns, row, strict=True)) for row in rows]
@@ -260,5 +278,5 @@ class RawStorage:
             raise ValueError(f"{dataset} 批次存在重复业务键")
         with self._writer_lock:
             self._insert(
-                self._writer, TABLES[dataset], names, [batch[name].to_list() for name in names]
+                self._writer, self._tables[dataset], names, [batch[name].to_list() for name in names]
             )

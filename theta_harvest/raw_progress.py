@@ -10,12 +10,11 @@ import json
 
 from .raw_frames import EVENT_CUTS, OPEN
 from .raw_sdk import HISTORY_METHODS, MODEL_PARAMS, RawSDK
-from .raw_storage import COLUMNS
+from .raw_storage import COLUMNS, INTRADAY, progress_dataset
 
 SDK_VERSION = version("thetadata")
 PLACEHOLDER = date(1970, 1, 1)
-MINUTES = ("QUOTE", "BAR", "GREEKS", "IV")
-DATASETS = ("ACTIVITY", *MINUTES, "OI", "EVENT")
+DATASETS = ("ACTIVITY", *INTRADAY, "OI", "EVENT")
 # Bump the relevant version for a semantic change that doesn't change field names.
 MAPPING = "raw-v1"
 CALENDAR = "option-hours-v1"
@@ -71,6 +70,7 @@ def _signature(*values: object) -> str:
 
 
 def progress_row(ticker: str, day: date, shard: Shard, options: RawSettings, *,
+                 interval: str = "1m",
                  close: time | None = None, report: date | None = None,
                  expected: set[tuple[float, str]] | None = None) -> dict:
     kind = shard.dataset
@@ -79,7 +79,7 @@ def progress_row(ticker: str, day: date, shard: Shard, options: RawSettings, *,
     if when is None:
         raise ValueError("OI 需要报告日")
     row = dict(
-        ticker=ticker, data_date=when, dataset=kind, source_symbol=shard.symbol,
+        ticker=ticker, data_date=when, dataset=progress_dataset(kind, interval), source_symbol=shard.symbol,
         expiration=shard.expiration, shard_key=shard.key,
         api_method="DAY" if daily else HISTORY_METHODS[kind], sdk_version=SDK_VERSION,
     )
@@ -89,8 +89,8 @@ def progress_row(ticker: str, day: date, shard: Shard, options: RawSettings, *,
     if expected is not None:
         # A recovered activity list can add contracts to an already seen expiry.
         rules.append(sorted(expected))
-    if kind in MINUTES or kind == "ALL":
-        rules.append("1m")
+    if kind in INTRADAY or kind == "ALL":
+        rules.append(interval)
     if kind in ("GREEKS", "IV", "ALL"):
         rules.append(MODEL_PARAMS)
     if kind in ("EVENT", "ALL"):

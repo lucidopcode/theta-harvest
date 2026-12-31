@@ -9,13 +9,15 @@ PID_FILE="$ROOT_DIR/run/theta-harvest.pid"
 usage() {
   cat >&2 <<EOF
 Usage:
-  $0 start YYYY-MM-DD YYYY-MM-DD --dataset NAME ... [--storage clickhouse] [--config PATH]
+  $0 start YYYY-MM-DD YYYY-MM-DD --dataset NAME ... --interval 1m|1h [--storage clickhouse] [--config PATH]
   $0 start YYYY-MM-DD YYYY-MM-DD [--storage csv|clickhouse] [--force] [--config PATH]
   $0 status
   $0 stop
 
   --dataset selects ACTIVITY, QUOTE, BAR (OHLC), GREEKS, IV, OI, EVENT or all.
   Separate names with spaces or commas, or repeat --dataset. Use all on its own.
+  --interval is required with --dataset. It only affects QUOTE, BAR, GREEKS and IV.
+  ACTIVITY and OI stay daily. EVENT keeps its fixed quote times.
   Datasets write directly to ClickHouse. Without --dataset, use CSV (default)
   or the legacy ClickHouse options chain.
   --force is only available for CSV.
@@ -56,8 +58,19 @@ find_python() {
 
 ensure_runtime() {
   local config_path="$ROOT_DIR/config.toml"
+  local has_dataset=0 has_interval=0 interval
   while (( $# )); do
     case "$1" in
+      --dataset|--dataset=*) has_dataset=1 ;;
+      --interval|--interval=*)
+        interval="${1#*=}"
+        if [[ "$1" == --interval ]]; then interval="${2:-}"; fi
+        if [[ "$interval" != 1m && "$interval" != 1h ]]; then
+          echo "Error: --interval requires 1m or 1h." >&2
+          return 2
+        fi
+        has_interval=1
+        ;;
       --config) shift; config_path="${1:-}" ;;
       --config=*) config_path="${1#*=}" ;;
     esac
@@ -67,6 +80,10 @@ ensure_runtime() {
     fi
     shift
   done
+  if (( has_dataset != has_interval )); then
+    echo "Error: --dataset and --interval (1m or 1h) must be specified together." >&2
+    return 2
+  fi
   if [[ ! -f "$config_path" ]]; then
     echo "Error: $config_path does not exist. Copy config.example.toml and configure it first." >&2
     return 1

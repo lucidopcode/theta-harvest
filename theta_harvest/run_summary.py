@@ -47,8 +47,9 @@ def _date_ranges(days: list[date]) -> str:
 
 
 class RunSummary:
-    def __init__(self, datasets: tuple[str, ...] = ("CHAIN",)) -> None:
+    def __init__(self, datasets: tuple[str, ...] = ("CHAIN",), *, interval: str | None = None) -> None:
         self.datasets = datasets
+        self.interval = interval
         self.symbols: tuple[str, ...] = ()
         self.context = ""
         self.error = ""
@@ -84,6 +85,8 @@ class RunSummary:
         mode = "CSV" if storage == "csv" else "ClickHouse 宽表"
         if self.datasets != ("CHAIN",):
             mode = "ClickHouse 分表 · " + ", ".join(self.datasets)
+            if self.interval:
+                mode += f" | 行情粒度 {self.interval}"
         lines = [
             f"ThetaData 采集汇总 · {outcome}",
             f"{mode} | {start} ~ {end}",

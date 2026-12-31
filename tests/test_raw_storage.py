@@ -20,6 +20,10 @@ DAY = date(2026, 6, 12)
 EXP = date(2026, 6, 19)
 STAMP = datetime(2026, 6, 12, 14, 30, 0, 123000, timezone.utc)
 CONFIG = ClickHouseConfig("legacy", "localhost", 9000, "user", "password", "old", "old_progress")
+HOURLY = {
+    "QUOTE": "td_option_quote_1h", "BAR": "td_option_ohlc_1h",
+    "GREEKS": "td_option_greeks_1h", "IV": "td_option_iv_1h",
+}
 PROGRESS = {
     "ticker": "NVDA", "data_date": DAY, "dataset": "ALL", "source_symbol": "NVDA",
     "shard_key": "DAY", "api_method": "DAY", "sdk_version": "1.0.19",
@@ -61,16 +65,20 @@ def _dtype(name: str) -> pl.DataType:
     }.get(kind, pl.String)
 
 
+@pytest.mark.parametrize("interval", ["1m", "1h"])
 @pytest.mark.parametrize("dataset", raw.TABLES)
-def test_single_synchronous_insert_of_all_business_fields(dataset: str) -> None:
+def test_single_synchronous_insert_of_all_business_fields(dataset: str, interval: str) -> None:
     frame = _frame(dataset)
     client = Mock()
     client.execute.return_value = frame.height
-    storage = raw.RawStorage(CONFIG, client)
+    table = raw.TABLES[dataset]
+    storage = raw.RawStorage(CONFIG, client, interval=interval)
     storage.write_batch(dataset, frame.with_columns(pl.lit(STAMP).alias("updated_at")))
     client.execute.assert_called_once()
     insert = client.execute.call_args
-    assert insert.args[0].startswith(f"INSERT INTO us_market.{raw.TABLES[dataset]} (")
+    assert raw.TABLES[dataset] == table
+    expected = HOURLY.get(dataset, table) if interval == "1h" else table
+    assert insert.args[0].startswith(f"INSERT INTO us_market.{expected} (")
     assert insert.kwargs == {"columnar": True, "types_check": False, "settings": {"async_insert": 0}}
     assert "updated_at" not in insert.args[0]
     assert pl.DataFrame(insert.args[1], schema=frame.schema, orient="col").equals(frame)
@@ -153,10 +161,11 @@ def test_duplicate_key_or_extra_fields_never_reach_clickhouse() -> None:
     client.execute.assert_not_called()
 
 
-def test_progress_uses_defaults_and_only_reads_on_explicit_request() -> None:
+@pytest.mark.parametrize("interval", ["1m", "1h"])
+def test_progress_uses_defaults_and_only_reads_on_explicit_request(interval: str) -> None:
     client = Mock()
     client.execute.side_effect = [1, [(*PROGRESS_VALUES, STAMP)]]
-    storage = raw.RawStorage(CONFIG, client)
+    storage = raw.RawStorage(CONFIG, client, interval=interval)
     storage.save_progress({**PROGRESS, "updated_at": STAMP})
     client.execute.assert_called_once()
     result = storage.progress("NVDA", DAY, DAY, days_only=True)
@@ -166,7 +175,9 @@ def test_progress_uses_defaults_and_only_reads_on_explicit_request() -> None:
     assert "updated_at" not in insert.args[0]
     assert insert.args[1] == [[value] for value in PROGRESS_VALUES]
     assert " FINAL " in read.args[0] and "dataset IN %(datasets)s" in read.args[0]
-    assert set(read.args[1]["datasets"]) == {"ALL", *raw.TABLES}
+    assert set(read.args[1]["datasets"]) == {
+        "ALL", *raw.TABLES, "ALL_1H", "QUOTE_1H", "BAR_1H", "GREEKS_1H", "IV_1H",
+    }
     assert "source_symbol = %(ticker)s" in read.args[0]
     assert "expiration = toDate('1970-01-01') AND shard_key = 'DAY'" in read.args[0]
     assert "status =" not in read.args[0] and "request_signature =" not in read.args[0]
@@ -181,6 +192,13 @@ def test_daily_marker_only_issues_synchronous_insert(dataset: str) -> None:
     insert = client.execute.call_args
     assert insert.args[0].startswith(f"INSERT INTO us_market.{raw._PROGRESS} (")
     assert insert.kwargs["settings"] == {"async_insert": 0}
+
+
+@pytest.mark.parametrize("dataset", ["ALL", *raw.TABLES])
+def test_hourly_progress_only_namespaces_intraday_and_all(dataset: str) -> None:
+    assert raw.progress_dataset(dataset, "1m") == dataset
+    expected = f"{dataset}_1H" if dataset in HOURLY or dataset == "ALL" else dataset
+    assert raw.progress_dataset(dataset, "1h") == expected
 
 
 def test_progress_proceeds_while_background_insert_is_blocked(monkeypatch) -> None:
@@ -220,14 +238,20 @@ def test_writer_closed_if_main_disconnect_fails(monkeypatch) -> None:
     writer.disconnect.assert_called_once_with()
 
 
-def test_one_query_returns_both_all_and_dataset_day_records_in_any_state() -> None:
+@pytest.mark.parametrize("days_only", [True, False])
+def test_one_query_preserves_progress_names_for_both_intervals(days_only: bool) -> None:
     client = Mock()
     client.execute.return_value = [
         (*PROGRESS_VALUES, STAMP),
+        (*PROGRESS_VALUES[:2], "ALL_1H", *PROGRESS_VALUES[3:], STAMP),
+        (*PROGRESS_VALUES[:2], "QUOTE_1H", *PROGRESS_VALUES[3:], STAMP),
         (*PROGRESS_VALUES[:2], "QUOTE", *PROGRESS_VALUES[3:9], "FAILED", *PROGRESS_VALUES[10:], STAMP),
     ]
-    rows = raw.RawStorage(CONFIG, client).progress("NVDA", DAY, DAY, days_only=True)
-    assert [(r["dataset"], r["status"]) for r in rows] == [("ALL", "COMPLETE"), ("QUOTE", "FAILED")]
+    storage = raw.RawStorage(CONFIG, client, interval="1h")
+    rows = storage.progress("NVDA", DAY, DAY, days_only=days_only)
+    assert [(r["dataset"], r["status"]) for r in rows] == [
+        ("ALL", "COMPLETE"), ("ALL_1H", "COMPLETE"), ("QUOTE_1H", "COMPLETE"), ("QUOTE", "FAILED"),
+    ]
     client.execute.assert_called_once()
 
 
@@ -299,6 +323,18 @@ def test_subset_validation_needs_only_requested_tables_and_progress() -> None:
     raw.RawStorage(CONFIG, client).validate(selected)
     for call in client.execute.call_args_list:
         assert set(call.args[1]["tables"]) == required
+
+
+def test_hourly_validation_uses_hourly_tables_and_shared_daily_and_event_tables() -> None:
+    tables, columns = _metadata()
+    renamed = {raw.TABLES[dataset]: name for dataset, name in HOURLY.items()}
+    for row in tables + columns:
+        row[0] = renamed.get(row[0], row[0])
+    client = Mock()
+    client.execute.side_effect = [tables, columns]
+    raw.RawStorage(CONFIG, client, interval="1h").validate()
+    for call in client.execute.call_args_list:
+        assert set(call.args[1]["tables"]) == {row[0] for row in tables}
 
 
 @pytest.mark.parametrize("missing", [False, True])

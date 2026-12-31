@@ -302,7 +302,29 @@ def test_pending_oi_stays_open_until_report_arrives(known_clock):
     assert store.state("OI")["status"] == "COMPLETE"
 
 
-def test_split_on_size_limit_reuses_successful_direction(known_clock):
+def test_hourly_six_datasets_only_refresh_pending_oi():
+    store, api = MemoryStore(), client()
+    names = ("ACTIVITY", "QUOTE", "BAR", "GREEKS", "IV", "OI")
+    api.option_history_open_interest.return_value = pl.DataFrame()
+    assert selected(store, api, *names, interval="1h") == 1
+    assert store.state("OI", "DAY")["status"] == "PENDING_OI"
+    again = client()
+    assert selected(store, again, *names, interval="1h") == 0
+    again.option_history_open_interest.assert_called_once()
+    for name in names[:-1]:
+        getattr(again, HISTORY_METHODS[name]).assert_not_called()
+    assert store.state("OI", "DAY")["status"] == "COMPLETE"
+
+
+def test_mismatched_storage_interval_stops_before_api_or_write():
+    store = raw_storage.RawStorage(Mock(), client=Mock(), interval="1m")
+    with pytest.raises(ValueError, match="行情粒度"):
+        RawHarvester(store, Mock(), interval="1h")
+    store.client.execute.assert_not_called()
+
+
+@pytest.mark.parametrize("interval,other,name", [("1m", "1h", "BAR"), ("1h", "1m", "BAR_1H")])
+def test_split_on_size_limit_reuses_successful_direction_only_for_same_interval(known_clock, interval, other, name):
     store, api = MemoryStore(), client()
     good = api.option_history_ohlc.return_value
 
@@ -314,13 +336,21 @@ def test_split_on_size_limit_reuses_successful_direction(known_clock):
         return good
 
     api.option_history_ohlc.side_effect = split
-    assert run(store, api) == 1
-    assert store.state("BAR", "call")["status"] == "COMPLETE"
+    assert selected(store, api, *TABLES, interval=interval) == 1
+    assert store.state(name, "call")["status"] == "COMPLETE"
+    assert store.state(name, "put")["status"] == "FAILED"
+    assert store.state(name, "DAY")["status"] == "PARTIAL"
+    independent = client()
+    assert selected(store, independent, "BAR", interval=other) == 0
+    independent.option_history_ohlc.assert_called_once()
+    assert independent.option_history_ohlc.call_args.kwargs["right"] == "both"
     api = client()
     api.option_history_ohlc.return_value = pl.DataFrame()
-    assert run(store, api) == 0
+    assert selected(store, api, *TABLES, interval=interval) == 0
     api.option_history_ohlc.assert_called_once()
     assert api.option_history_ohlc.call_args.kwargs["right"] == "put"
+    assert api.option_history_ohlc.call_args.kwargs["interval"] == interval
+    assert store.state(name, "DAY")["status"] == "COMPLETE"
 
 
 def test_empty_quote_with_known_activity_does_not_reopen_event(known_clock):
@@ -342,8 +372,8 @@ def test_cli_uses_existing_tables_only_and_rejects_force(monkeypatch, tmp_path, 
         encoding="utf-8",
     )
     args = ["--storage", "clickhouse", "--dataset", "all", "--start-date", str(DAY), "--end-date", str(DAY),
-            "--config", str(config)]
-    monkeypatch.setattr(raw_storage, "RawStorage", lambda _: store)
+            "--config", str(config), "--interval", "1m"]
+    monkeypatch.setattr(raw_storage, "RawStorage", lambda cfg, interval: store)
     never = Mock(side_effect=AssertionError("unexpected external call"))
     monkeypatch.setattr(cli, "ThetaClient", never)
     monkeypatch.setattr(cli, "ClickHouseStorage", never)
@@ -373,7 +403,10 @@ def test_historical_symbols():
     assert config.symbol("XYZ", REPORT) == "XYZ"
 
 
-def test_raw_cli_first_run_and_skip_with_only_connection_settings(monkeypatch, tmp_path, known_clock, lark_messages):
+@pytest.mark.parametrize("interval", ["1m", "1h"])
+def test_raw_cli_first_run_and_skip_with_only_connection_settings(
+    monkeypatch, tmp_path, known_clock, lark_messages, interval
+):
     config = tmp_path / "config.toml"
     config.write_text(
         'api_key = "fake-key"\nsymbols = ["XYZ"]\n'
@@ -385,23 +418,30 @@ def test_raw_cli_first_run_and_skip_with_only_connection_settings(monkeypatch, t
     auth = Mock(return_value=api)
     error = Mock(side_effect=AssertionError("unexpected error notification"))
     monkeypatch.setattr(cli.LarkNotifier, "notify_error", error)
-    monkeypatch.setattr(raw_storage, "RawStorage", lambda cfg: store)
+    storage = Mock(return_value=store)
+    monkeypatch.setattr(raw_storage, "RawStorage", storage)
     monkeypatch.setattr(cli, "ThetaClient", auth)
     args = ["--config", str(config), "--storage", "clickhouse", "--dataset", "all",
-            "--start-date", str(DAY), "--end-date", str(DAY)]
+            "--start-date", str(DAY), "--end-date", str(DAY), "--interval", interval]
     assert cli.main(args) == 0
     assert cli.main(args) == 0
     auth.assert_called_once()
+    assert storage.call_args.kwargs["interval"] == interval
+    assert api.option_history_quote.call_args.kwargs["interval"] == interval
     api.close.assert_called_once()
     assert len(lark_messages) == 2
     assert "成功 7 项" in lark_messages[0] and "总耗时" in lark_messages[0]
     assert "已跳过 7 项" in lark_messages[1] and "成功 0 项" in lark_messages[1]
+    assert all(f"行情粒度 {interval}" in message for message in lark_messages)
+    if interval == "1h":
+        assert all("QUOTE_1H" in message and "ACTIVITY_1H" not in message for message in lark_messages)
     assert store.log.count("close") == 2
     assert set(store.batches) == set(TABLES)
     assert list(tmp_path.iterdir()) == [config]
 
 
-def test_cli_reports_mixed_results_and_root_cause(monkeypatch, tmp_path, lark_messages):
+@pytest.mark.parametrize("interval,bar", [("1m", "BAR"), ("1h", "BAR_1H")])
+def test_cli_reports_mixed_results_and_root_cause(monkeypatch, tmp_path, lark_messages, interval, bar):
     config = tmp_path / "config.toml"
     config.write_text(
         'api_key = "fake-key"\nsymbols = ["XYZ"]\n'
@@ -413,15 +453,16 @@ def test_cli_reports_mixed_results_and_root_cause(monkeypatch, tmp_path, lark_me
     api.option_history_ohlc.side_effect = TimeoutError("upstream timeout fake-key fake-pass")
     api.option_history_open_interest.return_value = pl.DataFrame()
     monkeypatch.setattr("theta_harvest.raw_sdk.sleep", lambda _: None)
-    monkeypatch.setattr(raw_storage, "RawStorage", lambda _: store)
+    monkeypatch.setattr(raw_storage, "RawStorage", lambda cfg, interval: store)
     monkeypatch.setattr(cli, "ThetaClient", Mock(return_value=api))
-    args = ["--config", str(config), "--dataset", "all", "--start-date", str(DAY), "--end-date", str(DAY)]
+    args = ["--config", str(config), "--dataset", "all", "--start-date", str(DAY), "--end-date", str(DAY),
+            "--interval", interval]
     assert cli.main(args) == 1
     assert len(lark_messages) == 2
     alert, summary = lark_messages
     assert "harvest error" in alert and "采集汇总" in summary
     assert "成功 4 项" in summary and "失败 1、部分完成 1、等待 OI 1" in summary
-    assert f"失败 | XYZ BAR | {DAY}" in summary and f"{EXP}/both" in summary
+    assert f"失败 | XYZ {bar} | {DAY}" in summary and f"{EXP}/both" in summary
     assert "option_history_ohlc" in summary and "TimeoutError: upstream timeout" in summary
     assert "CLOCK_UNKNOWN" in summary and "PENDING_OI" in summary
     assert "fake-key" not in summary and "fake-pass" not in summary
@@ -930,10 +971,53 @@ def test_expired_on_position_day_does_not_fabricate_oi_or_wait_forever(known_clo
     assert api.option_history_open_interest.call_count == 2
 
 
-def selected(store, api, *names):
+def selected(store, api, *names, interval="1m"):
     return RawHarvester(
-        store, lambda: RawSDK(api), datasets=frozenset(names), workers=2
+        store, lambda: RawSDK(api), datasets=frozenset(names), workers=2, interval=interval
     ).run(("XYZ",), DAY, DAY)
+
+
+@pytest.mark.parametrize("first,second", [("1m", "1h"), ("1h", "1m")])
+@pytest.mark.parametrize("include_event", [False, True])
+def test_intervals_share_daily_data_but_keep_independent_progress(first, second, include_event, known_clock):
+    store = MemoryStore()
+    market = {"QUOTE", "BAR", "GREEKS", "IV"}
+    datasets = market | {"ACTIVITY", "OI"}
+    if include_event:
+        datasets.add("EVENT")
+    for interval in (first, second):
+        api = client()
+        old = store.rows.copy()
+        assert selected(store, api, *datasets, interval=interval) == 0
+        assert all(store.rows[key] == row for key, row in old.items())
+        for kind in market:
+            history = getattr(api, HISTORY_METHODS[kind])
+            history.assert_called_once()
+            assert history.call_args.kwargs["interval"] == interval
+            name = kind if interval == "1m" else kind + "_1H"
+            assert store.state(name, "DAY")["status"] == store.state(name, "both")["status"] == "COMPLETE"
+        if interval == first:
+            assert api.option_list_contracts.call_count == 2
+            api.option_history_open_interest.assert_called_once()
+            assert "interval" not in api.option_history_open_interest.call_args.kwargs
+            assert api.option_at_time_quote.call_count == (8 if include_event else 0)
+        else:
+            api.option_list_contracts.assert_not_called()
+            api.option_history_open_interest.assert_not_called()
+            api.option_at_time_quote.assert_not_called()
+
+    expected = datasets | {kind + "_1H" for kind in market}
+    if include_event:
+        expected.update({"ALL", "ALL_1H"})
+    assert {row["dataset"] for row in store.rows.values()} == expected
+    for kind in expected:
+        assert store.state(kind, "DAY")["status"] == "COMPLETE"
+    never = Mock(side_effect=AssertionError("unnecessary authentication"))
+    for interval in (first, second):
+        assert RawHarvester(store, never, datasets=frozenset(datasets), interval=interval).run(
+            ("XYZ",), DAY, DAY
+        ) == 0
+    never.assert_not_called()
 
 
 @pytest.mark.parametrize("dataset", TABLES)
@@ -1044,13 +1128,13 @@ def test_cli_accepts_mixed_case_repeated_names_and_infers_clickhouse(monkeypatch
             '["NVDA", "AAPL", "CBRS", "NBIS"]', '["XYZ"]'
         ), encoding="utf-8",
     )
-    monkeypatch.setattr(raw_storage, "RawStorage", lambda cfg: store)
+    monkeypatch.setattr(raw_storage, "RawStorage", lambda cfg, interval: store)
     monkeypatch.setattr(cli, "ThetaClient", Mock(return_value=api))
     never = Mock(side_effect=AssertionError("unexpected legacy route or network operation"))
     monkeypatch.setattr(cli, "ClickHouseStorage", never)
     monkeypatch.setattr(cli.LarkNotifier, "notify_error", never)
     args = ["--config", str(config), "--start-date", str(DAY), "--end-date", str(DAY),
-            "--dataset", "IV,qUoTe", "ohlc", "--dataset", "bar"]
+            "--dataset", "IV,qUoTe", "ohlc", "--dataset", "bar", "--interval", "1m"]
     assert cli.main(args) == 0
     assert len(lark_messages) == 1 and "成功 3 项" in lark_messages[0]
     assert "BAR, IV, QUOTE" in lark_messages[0] and "EVENT" not in lark_messages[0]
@@ -1066,7 +1150,7 @@ def test_cli_accepts_mixed_case_repeated_names_and_infers_clickhouse(monkeypatch
 def test_invalid_dataset_options_rejected_before_config_or_network(monkeypatch, options):
     never = Mock(side_effect=AssertionError("unexpected configuration access"))
     monkeypatch.setattr(cli, "load_config", never)
-    assert cli.main(["--start-date", str(DAY), "--end-date", str(DAY), *options]) == 2
+    assert cli.main(["--start-date", str(DAY), "--end-date", str(DAY), "--interval", "1m", *options]) == 2
     never.assert_not_called()
 
 
@@ -1098,16 +1182,23 @@ def test_separately_completed_datasets_can_build_aggregate_without_authenticatio
     assert store.state("ALL")["status"] == "COMPLETE"
 
 
-def test_event_clock_change_invalidates_stale_full_day_without_reopening_minutes(known_clock, monkeypatch):
+def test_event_clock_change_invalidates_both_aggregates_without_refetching_history(known_clock, monkeypatch):
     store = MemoryStore()
     assert run(store, client()) == 0
+    assert selected(store, client(), *TABLES, interval="1h") == 0
+    assert store.state("ALL_1H", "DAY")["status"] == "COMPLETE"
     with monkeypatch.context() as patch:
         patch.setattr(RawSDK, "QUOTE_CLOCK", ("UNKNOWN", ""))
         assert selected(store, client(), "EVENT") == 1
     assert store.state("ALL")["status"] == "PARTIAL"
+    assert store.state("ALL_1H", "DAY")["status"] == "PARTIAL"
     again = client()
     assert run(store, again) == 0
     again.option_history_quote.assert_not_called()
     assert again.option_at_time_quote.call_count == 8
     again.option_history_ohlc.assert_not_called()
     again.option_history_open_interest.assert_not_called()
+    restored = client()
+    assert selected(store, restored, *TABLES, interval="1h") == 0
+    assert restored.method_calls == []
+    assert store.state("ALL_1H", "DAY")["status"] == "COMPLETE"
