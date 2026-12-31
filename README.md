@@ -86,6 +86,7 @@ CSV 和 ClickHouse 宽表模式通过 `option_list_expirations()` 获取全部�
 
 - QUOTE、BAR、GREEKS、IV 直接按指定粒度请求 ThetaData。ACTIVITY 和 OI 共用日表，EVENT 使用固定截点。按美东交易日请求，时间戳统一存为 UTC 毫秒。原接口未提供 PIT 时间时写 `0 / UNKNOWN`。每次实际插入均由 ClickHouse 生成新的 `updated_at`。
 - 首次采集 `1h` 时，同一交易日、来源代码和行情数据集有多个到期日时合并为一次 `expiration="*"` 请求，响应按到期日校验、写入和记录进度。响应超限时回退到逐到期日请求，缺少预期合约时仅补查对应到期日。已有分片进度的任务只补未完成或签名失效的分片。`1m` 仍按到期日请求。
+- QUOTE、BAR、GREEKS、IV 遇到 ThetaData 的 `Corrupt FIT data` 或 `Wrong number of data fields` 解析错误时，直接缩小请求范围。全到期日请求先拆到期日，单个到期日再拆 CALL 和 PUT，仍失败的方向按行权价单独请求。仅最终失败的分片记为 `FAILED`，对应整日保留 `PARTIAL`。重跑会复用已确认的分片。不会自动用其他粒度替代原始行情。
 - 小时行情的整日和分片进度使用 `QUOTE_1H`、`BAR_1H`、`GREEKS_1H`、`IV_1H`。分钟行情及共享数据集沿用原标识和签名。两次任务均选择 `activity` 和 `oi` 时，切换粒度会复用有效日级进度和已保存的合约清单。
 - OI 按下一交易日的报告查询，可能超出命令的结束日。有效分片独立完成。报告日前到期的系列在通配报告有数据且定向补查仍为空时记为 `NO_DATA`。报告未到、报告日当天缺少独立清单或仍缺未到期系列时，整日保留 `PENDING_OI`，用原持仓日重跑会继续查询迟到报告。仅在标的曾换代码时需要额外指定 `[[dataset.symbol_history]]`，其中 `ticker` 为任务标的，`symbol` 为历史代码，`start` 和 `end` 为有效期的起止日期。
 - EVENT 只调用 `option_at_time_quote`，按到期日和截点查询美东截点前 1 毫秒的报价。正常交易日每个未拆分的到期日发出 8 次单点请求，提前收盘时跳过收盘后的截点。合约发现、重试及超限拆分另计。单点失败只重试该单点，不请求逐笔行情。

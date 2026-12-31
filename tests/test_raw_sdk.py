@@ -11,7 +11,7 @@ from thetadata.errors import NoDataFoundError
 
 from theta_harvest.client_session import RefreshingThetaClient
 from theta_harvest.pipeline import RetryExhaustedError
-from theta_harvest.raw_sdk import AccessDenied, RawSDK, ResponseTooLarge, Session
+from theta_harvest.raw_sdk import AccessDenied, CorruptHistoryData, RawSDK, ResponseTooLarge, Session
 
 
 DAY = date(2026, 6, 12)
@@ -145,6 +145,28 @@ class RPCError(grpc.RpcError):
 
     def trailing_metadata(self):
         return (("retry-after", self.retry_after),)
+
+
+def test_only_intraday_record_errors_split_before_retries_or_notification(monkeypatch):
+    monkeypatch.setattr("theta_harvest.raw_sdk.sleep", lambda seconds: None)
+    api, notifier = Mock(), Mock()
+    sdk = RawSDK(api, notifier)
+    corrupt = RPCError(grpc.StatusCode.INTERNAL)
+    corrupt.details = lambda: "Corrupt FIT data: invalid tick width"
+    api.option_history_quote.side_effect = [
+        corrupt, RPCError(grpc.StatusCode.INTERNAL, "temporary upstream failure"), pl.DataFrame(),
+        RPCError(grpc.StatusCode.INVALID_ARGUMENT, "invalid interval"),
+    ]
+    with pytest.raises(CorruptHistoryData, match="Corrupt FIT data"):
+        sdk.history("QUOTE", "NVDA", DAY, EXP)
+    assert sdk.requests == 1
+    assert sdk.history("QUOTE", "NVDA", DAY, EXP).is_empty()
+    with pytest.raises(grpc.RpcError, match="invalid interval"):
+        sdk.history("QUOTE", "NVDA", DAY, EXP)
+    api.option_history_open_interest.side_effect = [corrupt, pl.DataFrame()]
+    assert sdk.history("OI", "NVDA", DAY, EXP).is_empty()
+    assert (sdk.requests, sdk.retries) == (6, 2)
+    notifier.notify_error.assert_not_called()
 
 
 def test_retry_exhaustion_notifies_once_and_counters_are_thread_local(monkeypatch):

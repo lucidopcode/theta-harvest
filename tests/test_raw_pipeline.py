@@ -7,6 +7,7 @@ from pathlib import Path
 from threading import Barrier, BrokenBarrierError
 from unittest.mock import Mock
 
+import grpc
 import polars as pl
 import pytest
 
@@ -441,6 +442,71 @@ def test_oversized_history_falls_back_to_expiries_then_resumes_split_leaf(multi_
     assert selected(store, api, "BAR", interval=interval) == 0
     history.assert_called_once()
     assert history.call_args.kwargs["expiration"] == EXP and history.call_args.kwargs["right"] == "put"
+
+
+@pytest.mark.parametrize("code,message,previous_failure", [
+    (grpc.StatusCode.INTERNAL,
+     "Corrupt FIT data: record has more fields than the established tick width (1) near position 3368", False),
+    (grpc.StatusCode.INVALID_ARGUMENT, "Wrong number of data fields, expecting 11, got 6", True),
+], ids=["corrupt-fit", "wrong-field-count-resume"])
+def test_hourly_corrupt_history_isolates_and_resumes_only_bad_strike(
+    multi_expiry_api, monkeypatch, code, message, previous_failure,
+):
+    monkeypatch.setattr("theta_harvest.raw_sdk.sleep", lambda seconds: None)
+    store = MemoryStore()
+    api, expirations = multi_expiry_api
+    history = api.option_history_greeks_all
+    api.option_list_strikes.return_value = pl.DataFrame({"strike": [10.0, 20.0]})
+    for method in (api.option_list_contracts, history):
+        data = method.return_value
+        method.return_value = pl.concat([
+            data, data.head(1).with_columns(strike=pl.lit(20.0)),
+            data.head(1).with_columns(right=pl.lit("PUT")),
+        ])
+    if previous_failure:
+        # A failed wildcard from an older run left one failed "both" row per expiry.
+        history.side_effect = ValueError("previous wildcard failure")
+        assert selected(store, api, "GREEKS", interval="1h") == 1
+        assert sum(r["shard_key"] == "both" and r["status"] == "FAILED" for r in store.rows.values()) == 3
+        history.reset_mock()
+
+    def fetch(expiration, right, strike, **kw):
+        if expiration in ("*", EXP) and right in ("both", "call") and strike in ("*", "20.0"):
+            error = grpc.RpcError(message)
+            error.code = lambda: code
+            error.details = lambda: message
+            raise error
+        data = history.return_value.filter(pl.col("expiration") == str(expiration))
+        if right != "both":
+            data = data.filter(pl.col("right") == right.upper())
+        return data if strike == "*" else data.filter(pl.col("strike") == float(strike))
+
+    history.side_effect = fetch
+    assert selected(store, api, "GREEKS", interval="1h") == 1
+    calls = [(c.kwargs["expiration"], c.kwargs["right"], c.kwargs["strike"]) for c in history.call_args_list]
+    if not previous_failure:
+        assert calls.pop(0) == ("*", "both", "*")
+    assert sorted(calls) == sorted([(exp, "both", "*") for exp in expirations] + [
+        (EXP, "put", "*"), (EXP, "call", "*"), (EXP, "call", "10.0"), (EXP, "call", "20.0"),
+    ])
+    assert store.state("GREEKS_1H", "DAY")["status"] == "PARTIAL"
+    failed = store.state("GREEKS_1H", "call/20.0")
+    assert failed["status"] == "FAILED" and message in failed["last_error"]
+    assert pl.concat(store.batches["GREEKS"]).height == 4
+
+    history.reset_mock()
+    history.side_effect = None
+    history.return_value = history.return_value.filter(pl.col("strike") == 20)
+    assert selected(store, api, "GREEKS", interval="1h") == 0
+    history.assert_called_once()
+    args = history.call_args.kwargs
+    assert (args["expiration"], args["right"], args["strike"]) == (EXP, "call", "20.0")
+    rows = pl.concat(store.batches["GREEKS"])
+    assert rows.height == rows.unique(["expiration", "right", "strike"]).height == 5
+    assert store.state("GREEKS_1H", "DAY")["row_count"] == 5
+    api.reset_mock()
+    assert selected(store, api, "GREEKS", interval="1h") == 0
+    assert not api.method_calls
 
 
 def test_mismatched_storage_interval_stops_before_api_or_write():

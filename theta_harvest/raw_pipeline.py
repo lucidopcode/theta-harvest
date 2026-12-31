@@ -17,7 +17,7 @@ from .notifier import LarkNotifier
 from .pipeline import bounded_parallel_map
 from .raw_frames import EASTERN, EVENT_CUTS, OPEN, event_snapshot, normalize, quality_counts
 from .raw_progress import DATASETS, PLACEHOLDER, RawSettings, Shard, identity, matches, progress_row
-from .raw_sdk import AccessDenied, HISTORY_METHODS, MODEL_PARAMS, RawSDK, ResponseTooLarge, Session
+from .raw_sdk import AccessDenied, CorruptHistoryData, HISTORY_METHODS, MODEL_PARAMS, RawSDK, ResponseTooLarge, Session
 from .raw_storage import INTRADAY, RawStorage, progress_dataset
 from .raw_writer import MAX_ATTEMPTS, BatchWriter, WriteExhausted, retry_write
 from .run_summary import exception_reason
@@ -908,16 +908,19 @@ class _Day:
                     jobs.close()
                     denied = denied or (shard, result)
                     continue
-                if isinstance(result, ResponseTooLarge):
+                if isinstance(result, (ResponseTooLarge, CorruptHistoryData)):
                     if denied:
                         continue
+                    reason = "响应超限" if isinstance(result, ResponseTooLarge) else str(result)
                     if len(shards) > 1:
-                        LOGGER.warning("%s %s %s 全到期日响应超限，按 %d 个到期日重试",
-                                       shard.symbol, self.day, shard.dataset, len(shards))
+                        LOGGER.warning("%s %s %s 全到期日请求失败，按 %d 个到期日重试，%s",
+                                       shard.symbol, self.day, shard.dataset, len(shards), reason)
                         split.extend(shards)
                         continue
                     children = self._split(shard)
                     if children:
+                        LOGGER.warning("%s %s %s 拆为 %d 个分片重试，%s",
+                                       self.ticker, self.day, self._label(shard), len(children), reason)
                         split.extend(children)
                         continue
                 if isinstance(result, Exception) and len(shards) > 1:

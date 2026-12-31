@@ -42,6 +42,10 @@ class ResponseTooLarge(RuntimeError):
     """The caller must split this request before retrying."""
 
 
+class CorruptHistoryData(RuntimeError):
+    """ThetaData could not decode a record in an intraday history request."""
+
+
 class AccessDenied(RuntimeError):
     """The credentials cannot currently access this endpoint."""
 
@@ -188,6 +192,13 @@ class RawSDK:
                     )
                 ):
                     raise ResponseTooLarge(f"{name} 响应超限 ({context})") from exc
+                # Only intraday history requests have an interval. Split these two
+                # record errors before generic retry or INVALID_ARGUMENT handling.
+                if "interval" in params and status in ("INTERNAL", "INVALID_ARGUMENT"):
+                    details = getattr(exc, "details", None)
+                    reason = (details() if callable(details) else None) or str(exc)
+                    if any(hint in reason.lower() for hint in ("corrupt fit data", "wrong number of data fields")):
+                        raise CorruptHistoryData(reason) from exc
                 if status in ("INVALID_ARGUMENT", "UNIMPLEMENTED") or http in (400, 404, 422):
                     raise
                 limited = status == "RESOURCE_EXHAUSTED" or http == 429
