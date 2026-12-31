@@ -7,7 +7,7 @@ import grpc
 import polars as pl
 import pytest
 from thetadata import ThetaClient
-from thetadata.errors import NoDataFoundError
+from thetadata.errors import AuthenticationError, NoDataFoundError
 
 from theta_harvest.client_session import RefreshingThetaClient
 from theta_harvest.pipeline import RetryExhaustedError
@@ -276,17 +276,93 @@ def test_throttling_respects_server_delay_and_extensions(monkeypatch, hint, exte
     assert delays == expected
 
 
-def test_auth_errors_and_oversized_response_never_become_empty_results(monkeypatch):
-    monkeypatch.setattr("theta_harvest.raw_sdk.sleep", lambda seconds: None)
-    client = Mock()
+def test_auth_errors_and_oversized_response_never_become_empty_results():
+    client, factory = Mock(), Mock()
     client.option_history_quote.side_effect = [
         RPCError(grpc.StatusCode.PERMISSION_DENIED),
         RPCError(grpc.StatusCode.RESOURCE_EXHAUSTED, "Received message larger than max"),
-        RPCError(grpc.StatusCode.UNAUTHENTICATED),
-        RPCError(grpc.StatusCode.UNAUTHENTICATED),
     ]
-    sdk = RawSDK(RefreshingThetaClient(client, lambda: client))
-    for error in (AccessDenied, ResponseTooLarge, AccessDenied):
+    sdk = RawSDK(RefreshingThetaClient(client, factory))
+    for error in (AccessDenied, ResponseTooLarge):
         with pytest.raises(error):
             sdk.history("QUOTE", "NVDA", DAY, EXP)
-    assert (sdk.requests, sdk.retries) == (4, 1)
+    assert (sdk.requests, sdk.retries) == (2, 0)
+    factory.assert_not_called()
+
+
+def test_repeated_invalid_sessions_replay_iv_without_spending_network_retries(monkeypatch):
+    auth_waits, backoffs = [], []
+    monkeypatch.setattr("theta_harvest.client_session.monotonic", lambda: sum(auth_waits))
+    monkeypatch.setattr("theta_harvest.client_session.sleep", auth_waits.append)
+    monkeypatch.setattr("theta_harvest.raw_sdk.sleep", backoffs.append)
+    client, notifier = Mock(), Mock()
+    iv = client.option_history_greeks_implied_volatility
+    iv.side_effect = [
+        *(RPCError(grpc.StatusCode.UNAUTHENTICATED) for _ in range(7)),
+        *(TimeoutError() for _ in range(4)),
+        pl.DataFrame({"iv": [0.5]}),
+    ]
+    factory = Mock(return_value=client)
+    sdk = RawSDK(RefreshingThetaClient(client, factory), notifier)
+    result = sdk.history("IV", "NVDA", DAY, EXP, interval="1h")
+    assert result["iv"].to_list() == [0.5]
+    assert factory.call_count == 7 and auth_waits == [10] * 6
+    assert backoffs == [1, 2, 4, 8]
+    assert iv.call_args_list == [iv.call_args] * 12
+    assert (sdk.requests, sdk.retries) == (12, 11)
+    assert sdk.timings()["total"]["calls"] == 12
+    notifier.notify_error.assert_not_called()
+
+
+def test_refresh_factory_failures_wait_for_recovery_and_allow_interruption(monkeypatch):
+    delays = []
+    monkeypatch.setattr("theta_harvest.client_session.sleep", delays.append)
+    old, new = Mock(), Mock()
+    old.option_history_quote.side_effect = RPCError(grpc.StatusCode.UNAUTHENTICATED)
+    new.option_history_quote.return_value = pl.DataFrame({"bid": [1.5]})
+    factory = Mock(side_effect=[AuthenticationError("expired"), TimeoutError(), new])
+    sdk = RawSDK(RefreshingThetaClient(old, factory))
+    assert sdk.history("QUOTE", "NVDA", DAY, EXP)["bid"].to_list() == [1.5]
+    assert delays == [10, 10]
+    assert old.option_history_quote.call_args == new.option_history_quote.call_args
+    assert (sdk.requests, sdk.retries) == (2, 1)
+
+    interrupted = RefreshingThetaClient(old, Mock(side_effect=KeyboardInterrupt))
+    with pytest.raises(KeyboardInterrupt):
+        interrupted.option_history_quote()
+
+
+@pytest.mark.parametrize("empty", [False, True])
+def test_reauth_alerts_count_rejected_sessions_and_reset_after_valid_response(monkeypatch, empty):
+    waits, alerts = [], []
+    monkeypatch.setattr("theta_harvest.client_session.monotonic", lambda: sum(waits))
+    monkeypatch.setattr("theta_harvest.client_session.sleep", waits.append)
+    client = Mock()
+    denied = RPCError(grpc.StatusCode.UNAUTHENTICATED)
+    valid = NoDataFoundError() if empty else pl.DataFrame({"bid": [1.0]})
+    client.option_history_quote.side_effect = [denied] * 16 + [valid, denied, valid]
+
+    def notify(operation, reason, elapsed):
+        alerts.append((sum(waits), operation, reason, elapsed))
+
+    sdk = RawSDK(RefreshingThetaClient(client, lambda: client, on_auth_alert=notify))
+    assert sdk.history("QUOTE", "NVDA", DAY, EXP).is_empty() == empty
+    assert alerts == [(t, "option_history_quote", "UNAUTHENTICATED", 70) for t in (70, 140)]
+    waits.append(300)
+    assert sdk.history("QUOTE", "NVDA", DAY, EXP).is_empty() == empty
+    assert len(alerts) == 2
+
+
+def test_reauth_alert_failure_does_not_stop_retries_or_flood_notifications(monkeypatch):
+    waits = []
+    monkeypatch.setattr("theta_harvest.client_session.monotonic", lambda: sum(waits))
+    monkeypatch.setattr("theta_harvest.client_session.sleep", waits.append)
+    old, new = Mock(), Mock()
+    old.request.side_effect = RPCError(grpc.StatusCode.UNAUTHENTICATED)
+    new.request.return_value = "ok"
+    factory = Mock(side_effect=[AuthenticationError("expired")] * 15 + [new])
+    notify = Mock(side_effect=RuntimeError("alert unavailable"))
+    client = RefreshingThetaClient(old, factory, on_auth_alert=notify)
+    assert client.request() == "ok"
+    assert waits == [10] * 15
+    assert [c.args for c in notify.call_args_list] == [("request", "AuthenticationError", 70)] * 2

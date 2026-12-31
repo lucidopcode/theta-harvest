@@ -4,7 +4,7 @@ from collections import defaultdict
 from datetime import date, datetime, time, timedelta
 from functools import partial
 from pathlib import Path
-from threading import Barrier, BrokenBarrierError
+from threading import Barrier, BrokenBarrierError, Event
 from unittest.mock import Mock
 
 import grpc
@@ -594,6 +594,48 @@ def test_historical_symbols():
     ]})
     assert config.symbol("XYZ", DAY) == "OLD"
     assert config.symbol("XYZ", REPORT) == "XYZ"
+
+
+def test_reauth_lark_alert_does_not_block_cli_or_change_day_result(monkeypatch, tmp_path):
+    config = tmp_path / "config.toml"
+    config.write_text(
+        'api_key = "fake-key"\nsymbols = ["XYZ"]\n'
+        '[clickhouse]\nhost = "example.invalid"\nport = 9000\nuser = "u"\npassword = "fake-pass"\n'
+        '[lark]\nwebhook_url = "https://example.invalid/"\n',
+        encoding="utf-8",
+    )
+    store, old = MemoryStore(), client()
+    old.calendar_on_date.side_effect = RuntimeError("Invalid session ID")
+    login = Mock(side_effect=[old] + [TimeoutError("fake-key fake-pass")] * 8 + [client()])
+    monkeypatch.setattr(raw_storage, "RawStorage", lambda *args, **kwargs: store)
+    monkeypatch.setattr(cli, "ThetaClient", login)
+    waits, alerts, summaries = [], [], []
+    monkeypatch.setattr("theta_harvest.client_session.monotonic", lambda: sum(waits))
+    monkeypatch.setattr("theta_harvest.client_session.sleep", waits.append)
+    started, release, blocked = Event(), Event(), Event()
+
+    def send(self, text):
+        if "采集汇总" in text:
+            summaries.append(text)
+        else:
+            alerts.append(text)
+            started.set()
+            if not release.wait(timeout=3):
+                blocked.set()
+
+    monkeypatch.setattr(cli.LarkNotifier, "_send", send)
+    try:
+        assert cli.main(["--config", str(config), "--start-date", str(DAY), "--end-date", str(DAY),
+                         "--dataset", "iv", "--interval", "1h"]) == 0
+        assert started.wait(timeout=2) and not blocked.is_set()
+    finally:
+        release.set()
+    assert waits == [10] * 8
+    assert len(alerts) == 1 and len(summaries) == 1
+    assert all(s in alerts[0] for s in ("连续认证失败", "XYZ", "calendar_on_date", "TimeoutError", "仍在运行"))
+    assert "fake-key" not in alerts[0] and "fake-pass" not in alerts[0]
+    assert "成功 1 项" in summaries[0]
+    assert store.state("IV_1H", "DAY")["status"] == "COMPLETE"
 
 
 @pytest.mark.parametrize("interval", ["1m", "1h"])

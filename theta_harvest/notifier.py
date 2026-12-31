@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import date
 import logging
+from threading import Thread
 import traceback
 from typing import Any
 
@@ -70,6 +71,18 @@ class LarkNotifier:
             if secret:
                 message = message.replace(secret, "***")
         return message
+
+    def notify_reauth(self, operation: str, reason: str, elapsed: float) -> None:
+        context = self.summary.context if self.summary else ""
+        message = (
+            f"ThetaData 采集告警 · 连续认证失败超过 1 分钟\n"
+            f"{self.storage} | {self.start_date} ~ {self.end_date}\n"
+            f"{context} | {operation} | {reason}\n"
+            f"本轮已持续 {elapsed:.1f} 秒，任务仍在运行。每 10 秒重新认证，恢复后自动续采。"
+        )
+        # Webhook retries must not delay the shared session refresh.
+        text = self._redact(message)[:MAX_MESSAGE_LENGTH]
+        Thread(target=self._send, args=(text,), name="lark-reauth").start()
 
     def notify_summary(self, elapsed: float) -> None:
         if self.summary is None:

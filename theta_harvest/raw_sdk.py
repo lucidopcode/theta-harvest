@@ -14,7 +14,7 @@ from zoneinfo import ZoneInfo
 import polars as pl
 from thetadata.errors import AuthenticationError, NoDataFoundError
 
-from .client_session import is_unauthenticated_session_error
+from .client_session import RefreshingThetaClient
 from .pipeline import RetryExhaustedError, _to_polars
 
 
@@ -153,20 +153,26 @@ class RawSDK:
 
     def _call(self, name: str, **params: Any) -> pl.DataFrame:
         context = " ".join(f"{k}={v}" for k, v in params.items())
-        method = getattr(self.client, name)
-        refreshed = False
+        initial_requests = self.requests
+
+        def invoke(method: Callable[..., Any]) -> Any:
+            while True:
+                with self._pause_lock:
+                    delay = self._pause_until - monotonic()
+                if delay <= 0:
+                    break
+                sleep(math.ceil(delay))
+            self._counts.retries = self.retries + int(self.requests > initial_requests)
+            self._counts.requests = self.requests + 1
+            return self._timed_request(name, method, params)
+
         for attempt in range(1, 6):
             self._slots.acquire()
             try:
-                while True:
-                    with self._pause_lock:
-                        delay = self._pause_until - monotonic()
-                    if delay <= 0:
-                        break
-                    sleep(math.ceil(delay))
-                self._counts.requests = self.requests + 1
-                self._counts.retries = self.retries + int(attempt > 1)
-                response = self._timed_request(name, method, params)
+                if isinstance(self.client, RefreshingThetaClient):
+                    response = self.client.call_with_refresh(name, invoke)
+                else:
+                    response = invoke(getattr(self.client, name))
             except NoDataFoundError:
                 return pl.DataFrame()
             except (ResponseTooLarge, AccessDenied, ValueError, TypeError, pl.exceptions.PolarsError):
@@ -179,11 +185,6 @@ class RawSDK:
                     status == "PERMISSION_DENIED" or http in (401, 403)
                 ):
                     raise AccessDenied(f"{name} 鉴权失败或权限不足") from exc
-                if is_unauthenticated_session_error(exc):
-                    # RefreshingThetaClient has already replaced the failed client.
-                    if refreshed:
-                        raise AccessDenied(f"{name} 会话刷新后仍未通过认证") from exc
-                    refreshed = True
                 message = str(exc).lower()
                 if http == 413 or isinstance(exc, MemoryError) or any(
                     text in message for text in (

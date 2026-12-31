@@ -83,8 +83,6 @@ def test_refreshed_client_keeps_deadline_proxy() -> None:
         return Client(DeadlineStubProxy(new_stub, 300))
 
     client = RefreshingThetaClient(Client(old_stub), factory)
-    with pytest.raises(UnauthenticatedError):
-        client.request("first")
-
+    assert client.request("first") == "response:first"
     assert client.request("second") == "response:second"
-    assert new_stub.GetOptionHistoryOhlc.calls == [{"timeout": 300}]
+    assert new_stub.GetOptionHistoryOhlc.calls == [{"timeout": 300}, {"timeout": 300}]

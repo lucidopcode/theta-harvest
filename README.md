@@ -182,11 +182,13 @@ ClickHouse 只保存键、OHLC、Quote，以及 `delta, gamma, theta, vega, rho,
 
 ## 错误和重试
 
-每个真实 API 请求以及客户端鉴权最多尝试 5 次，使用指数退避。ThetaData gRPC 请求还受 `grpc_request_deadline_seconds` 限制，超时产生的 `DEADLINE_EXCEEDED` 与其他临时网络错误一样进入重试。日志包含请求上下文、异常类型、源文件和代码行号。单个批次最终失败后会跳过该完整批次并继续处理，程序结束时汇总失败并返回非零退出码。
+首次登录和普通临时网络错误最多尝试 5 次，使用指数退避。ThetaData gRPC 请求还受 `grpc_request_deadline_seconds` 限制，超时产生的 `DEADLINE_EXCEEDED` 与其他临时网络错误一样进入重试。日志包含请求上下文、异常类型、源文件和代码行号。单个批次最终失败后会跳过该完整批次并继续处理，程序结束时汇总失败并返回非零退出码。
 
 错误通过配置的 Lark webhook 即时发送。有重试的操作只在第 5 次仍失败时告警；拼接、暂存、CSV/ClickHouse 写入和未处理异常发生时立即告警。`option_list_dates` 以及 OHLC、Quote、Greeks 历史接口的 `NoDataFoundError` 属于正常空结果，不重试或告警；三类历史结果仍按全外连接合并，同日其他 expiration 的有效数据会正常写入。Lark 自身失败只记本地日志，不递归告警。Webhook、API key 和 ClickHouse 密码不会写入日志或消息。
 
-当 gRPC 返回 `UNAUTHENTICATED` 或 `Invalid session ID` 时，后台进程会使用配置中的 API key 重新认证并替换底层 `ThetaClient`，随后由原重试周期继续刚才失败的请求。该过程不会重置 symbols、到期日循环或已经生成的临时分片。若另一台机器持续使用同一 API key，多个独立会话仍可能相互使 session 失效；程序最多尝试 5 次，不会无限重连。
+采集中遇到 `UNAUTHENTICATED` 或 `Invalid session ID` 时，由一个线程立即重新认证，其余线程在发送新请求前等待。重新认证失败时每隔 10 秒重试，直到恢复或手动停止。取得新会话后自动重发原请求。如果新会话又被拒绝，两次重新认证至少间隔 10 秒。会话恢复不占用普通请求的 5 次尝试额度。多个进程使用同一 API key 可能导致会话反复失效，请检查是否有其他终端在运行。接口明确返回 `PERMISSION_DENIED` 时仍按权限不足处理。
+
+从首次会话失效开始，所有线程共用一个计时器。每次重新认证失败或新会话再次被拒绝时检查经过时间。连续失败超过 60 秒就向 Lark 发一次告警，并从这次告警重新计时。恰好 60 秒时不会触发。当前会话首次请求成功或返回正常空结果后，清除累计时间。告警在后台发送，发送失败也不会中止重新认证或改变任务汇总。
 
 官方 SDK 和 HTTP 客户端的 INFO 日志已关闭，避免日志输出账户资料；API key 不写入日志、CSV 或完成标记。
 

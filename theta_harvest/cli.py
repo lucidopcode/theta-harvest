@@ -265,7 +265,7 @@ def main(argv: list[str] | None = None) -> int:
                 context="production API",
                 on_exhausted=notifier.notify_error,
             )
-            return RefreshingThetaClient(initial_client, create_client)
+            return RefreshingThetaClient(initial_client, create_client, on_auth_alert=notifier.notify_reauth)
 
         if datasets is not None:
             from .raw_pipeline import RawHarvester

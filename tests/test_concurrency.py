@@ -1,11 +1,10 @@
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime
 from pathlib import Path
-from threading import Event, Lock
+from threading import Barrier, Event, Lock
 import time
 from zoneinfo import ZoneInfo
 
@@ -97,24 +96,18 @@ class UnauthenticatedError(RuntimeError):
 
 def test_concurrent_session_failures_create_only_one_new_client() -> None:
     worker_count = 4
-    arrived = 0
+    arrived = Barrier(worker_count, timeout=2)
     lock = Lock()
-    release = Event()
     factory_calls = 0
 
     class OldClient:
-        def request(self) -> None:
-            nonlocal arrived
-            with lock:
-                arrived += 1
-                if arrived == worker_count:
-                    release.set()
-            assert release.wait(timeout=2)
+        def request(self, value: int, *, symbol: str) -> str:
+            arrived.wait()
             raise UnauthenticatedError("Invalid session ID")
 
     class NewClient:
-        def request(self) -> str:
-            return "ok"
+        def request(self, value: int, *, symbol: str) -> str:
+            return f"{symbol}:{value}"
 
     def factory() -> NewClient:
         nonlocal factory_calls
@@ -124,22 +117,76 @@ def test_concurrent_session_failures_create_only_one_new_client() -> None:
 
     client = RefreshingThetaClient(OldClient(), factory)
     with ThreadPoolExecutor(max_workers=worker_count) as executor:
-        failures = list(executor.map(lambda _: _capture_error(client.request), range(worker_count)))
-    assert all(isinstance(error, UnauthenticatedError) for error in failures)
+        requests = [
+            executor.submit(client.request, i, symbol="NVDA") for i in range(worker_count)
+        ]
+        assert [request.result(timeout=3) for request in requests] == [
+            f"NVDA:{i}" for i in range(worker_count)
+        ]
     assert factory_calls == 1
 
-    with ThreadPoolExecutor(max_workers=worker_count) as executor:
-        assert list(executor.map(lambda _: client.request(), range(worker_count))) == [
-            "ok"
-        ] * worker_count
 
+def test_reauthentication_retries_every_ten_seconds_and_blocks_new_requests(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    waiting = Event()
+    resume = Event()
+    late_started = Event()
+    stale_request = Event()
+    attempts = 0
+    delays: list[float] = []
+    alerts: list[float] = []
 
-def _capture_error(operation: Callable[[], object]) -> BaseException | None:
-    try:
-        operation()
-    except BaseException as exc:
-        return exc
-    return None
+    class OldClient:
+        def request(self, value: str) -> str:
+            if value == "late":
+                stale_request.set()
+            raise UnauthenticatedError("Invalid session ID")
+
+    class NewClient:
+        def request(self, value: str) -> str:
+            return value
+
+    def factory() -> NewClient:
+        nonlocal attempts
+        attempts += 1
+        if attempts <= 15:
+            raise UnauthenticatedError("Invalid session ID")
+        return NewClient()
+
+    def pause(seconds: float) -> None:
+        delays.append(seconds)
+        waiting.set()
+        assert resume.wait(timeout=3)
+
+    monkeypatch.setattr("theta_harvest.client_session.sleep", pause)
+    monkeypatch.setattr("theta_harvest.client_session.monotonic", lambda: sum(delays))
+    request = RefreshingThetaClient(
+        OldClient(), factory, on_auth_alert=lambda *_: alerts.append(sum(delays))
+    ).request
+
+    def late_request() -> str:
+        late_started.set()
+        return request("late")
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first = executor.submit(request, "first")
+        try:
+            assert waiting.wait(timeout=2)
+            late = executor.submit(late_request)
+            assert late_started.wait(timeout=2)
+            assert not stale_request.wait(timeout=0.1)
+            assert not late.done()
+            assert attempts == 1
+        finally:
+            resume.set()
+        assert first.result(timeout=2) == "first"
+        assert late.result(timeout=2) == "late"
+
+    assert attempts == 16
+    assert delays == [10] * 15
+    assert alerts == [70, 140]
+    assert not stale_request.is_set()
 
 
 class RecordingNotifier:
